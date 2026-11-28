@@ -642,6 +642,42 @@ async def test_expired_credentials_at_library_discovery_request_reauthorization(
     assert session.finished is None
 
 
+@pytest.mark.parametrize(
+    "error", [requests.exceptions.ConnectionError, requests.exceptions.SSLError]
+)
+async def test_profile_connection_error_keeps_upstream_feedback_without_owner_fallback(
+    error: type[requests.exceptions.ConnectionError],
+) -> None:
+    """A connection failure keeps the selected profile and reports cannot_connect safely."""
+    owner, child = _account(), _account(2, CHILD_TOKEN)
+    owner.users.return_value = [_user()]
+    owner.switchHomeUser.return_value = child
+    session = FlowSession()
+    with (
+        patch(
+            "music_assistant.providers.plex.setup_flow.discover_local_servers",
+            AsyncMock(return_value=(None, None)),
+        ),
+        patch(
+            "music_assistant.providers.plex.setup_flow._authenticate",
+            AsyncMock(return_value=OWNER_TOKEN),
+        ) as authenticate,
+        patch("music_assistant.providers.plex.profiles.MyPlexAccount", return_value=owner),
+        patch(
+            "music_assistant.providers.plex.setup_flow.get_section_info",
+            AsyncMock(side_effect=error(f"token={CHILD_TOKEN}")),
+        ) as sections,
+        pytest.raises(AbortFlow, match="cancelled"),
+    ):
+        await run_setup(session)  # type: ignore[arg-type]
+    assert session.forms[-1][2] == {"base": "cannot_connect"}
+    assert sections.await_args is not None
+    assert sections.await_args.args[1] == CHILD_TOKEN
+    sections.assert_awaited_once()
+    authenticate.assert_awaited_once()
+    assert session.finished is None
+
+
 async def test_revoked_server_access_at_runtime_cannot_reconnect_as_owner() -> None:
     """Profile revocation also fails closed after an instance has been restored."""
     provider = _provider("2")

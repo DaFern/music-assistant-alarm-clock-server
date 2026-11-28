@@ -152,6 +152,11 @@ CONF_BUFFER_DEPTH: Final[str] = "buffer_depth"
 # cliairplay then makes up to 12 attempts, 500 ms apart. Cover that 5.5-second
 # retry span plus control-response and status-delivery margin.
 AIRPLAY_START_ACK_TIMEOUT_MS: Final[int] = 7000
+# How long a forced stop waits for the binary to confirm STOP ([STATUS] stopped)
+# before it kills the process. The binary first releases the receiver (RTSP
+# TEARDOWN), which some receivers need to free their output (squeezelite-esp32);
+# that normally takes milliseconds.
+AIRPLAY_STOP_ACK_TIMEOUT: Final[float] = 2.0
 # A join can additionally withhold its ack while receiver-clock verification
 # settles. Keep its independently named bound aligned with the buffered retry
 # span too; command failures still answer either wait immediately.
@@ -355,6 +360,15 @@ AIRPLAY_VOLUME_MUTE: Final[float] = -144.0
 # an echo that arrives after the next level was already sent would otherwise be
 # read as the user turning the knob and written straight back to the device.
 AIRPLAY_VOLUME_ECHO_GRACE_S: Final[float] = 2.0
+# Providers of the native protocol of devices that can set a level of their own when an
+# AirPlay session starts without one (a WiiM Mini jumps to 60%, a Bose SoundTouch to
+# 100%). While that native protocol owns the volume, a session to such a device starts
+# at its native level. Only devices whose AirPlay scale is their native scale are
+# listed: one with another scale needs its level converted first. Any other device gets
+# no start volume and keeps the level it has.
+AIRPLAY_NATIVE_START_VOLUME_PROVIDERS: Final[frozenset[str]] = frozenset(
+    {"wiim", "bose_soundtouch"}
+)
 
 AIRPLAY_PCM_FORMAT = AudioFormat(
     content_type=ContentType.from_bit_depth(16), sample_rate=44100, bit_depth=16

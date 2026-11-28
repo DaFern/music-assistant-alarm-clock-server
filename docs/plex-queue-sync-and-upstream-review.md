@@ -1,5 +1,8 @@
 # Plex queue synchronization and upstream review — 2026-11-28
 
+The later [stable 2.10.14 integration report](2.10.14-integration.md) supersedes
+the pending-integration status below on the integration branch only.
+
 ## Scope and deployment
 
 This branch contains a queue synchronization repair and a read-only upstream

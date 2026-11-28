@@ -62,7 +62,11 @@ from music_assistant.helpers.throttle_retry import (
     throttle_with_retries,
 )
 from music_assistant.helpers.util import lock
-from music_assistant.models.music_provider import MusicProvider, ProviderStreamLimitError
+from music_assistant.models.music_provider import (
+    ARTIST_ALBUMS_LIMIT,
+    MusicProvider,
+    ProviderStreamLimitError,
+)
 from music_assistant.providers.spotify_connect.base import (
     AUDIO_QUALITY_LOSSLESS,
     AUDIO_QUALITY_OPTIONS,
@@ -87,6 +91,7 @@ from .constants import (
     CONF_SYNC_PODCAST_PROGRESS,
     CREDENTIALS_FILE,
     LIKED_SONGS_FAKE_PLAYLIST_ID_PREFIX,
+    PLAYLIST_ITEM_TYPES,
     SOLOIST_DATA_DIR_NAME,
 )
 from .helpers import get_spotify_token
@@ -727,10 +732,17 @@ class SpotifyProvider(MusicProvider):
         ]
 
     @use_cache(3600 * 3, allow_expired_cache=True)  # 3 hours
-    async def get_playlist_tracks(self, prov_playlist_id: str, page: int = 0) -> list[Track]:
-        """Get playlist tracks."""
+    async def get_playlist_tracks(
+        self, prov_playlist_id: str, page: int = 0
+    ) -> list[Track | PodcastEpisode]:
+        """Get playlist tracks and podcast episodes."""
         is_liked_songs = prov_playlist_id == self._get_liked_songs_playlist_id()
         uri = "me/tracks" if is_liked_songs else f"playlists/{prov_playlist_id}/items"
+        # Without additional_types Spotify returns an episode in a playlist as a track
+        # object carrying the episode id, which then 404s on the tracks endpoint.
+        page_kwargs: dict[str, Any] = (
+            {} if is_liked_songs else {"additional_types": PLAYLIST_ITEM_TYPES}
+        )
 
         # Liked songs always require global session
         # For other playlists, call get_playlist first to trigger the fallback logic
@@ -764,6 +776,7 @@ class SpotifyProvider(MusicProvider):
                         limit=page_size,
                         offset=offset,
                         use_global_session=use_global,
+                        **page_kwargs,
                     )
                 break
             except MediaNotFoundError:
@@ -775,7 +788,7 @@ class SpotifyProvider(MusicProvider):
         if use_global and not known_global:
             await self._set_playlist_requires_global_token(prov_playlist_id)
 
-        result: list[Track] = []
+        result: list[Track | PodcastEpisode] = []
         total = spotify_result.get("total", 0)
         items = spotify_result.get("items", [])
         # playlists/{id}/items is transitioning from item["track"] to item["item"]
@@ -785,29 +798,36 @@ class SpotifyProvider(MusicProvider):
             # so we need to break when we've reached the total.
             if (offset + index) > total:
                 break
-            track_data = item and (item.get("item") or item.get("track"))
-            if not (track_data and track_data.get("id")):
+            item_data = item and (item.get("item") or item.get("track"))
+            if not (item_data and item_data.get("id")):
                 continue
-            track = parse_track(track_data, self)
-            track.position = offset + index
-            result.append(track)
+            playlist_item: Track | PodcastEpisode
+            if item_data.get("type") == "episode":
+                playlist_item = parse_podcast_episode(item_data, self)
+            else:
+                playlist_item = parse_track(item_data, self)
+            playlist_item.position = offset + index
+            result.append(playlist_item)
         return result
 
     @use_cache(86400 * 14, allow_expired_cache=True)  # 14 days
     async def get_artist_albums(self, prov_artist_id: str) -> list[Album]:
-        """Get a list of all albums for the given artist."""
+        """Get a list of albums for the given artist."""
+        albums: list[Album] = []
         try:
-            return [
-                parse_album(item, self)
-                async for item in self._get_all_items(
-                    f"artists/{prov_artist_id}/albums?include_groups=album,single,compilation",
-                    limit=10,
-                )
-                if (item and item["id"])
-            ]
+            async for item in self._get_all_items(
+                f"artists/{prov_artist_id}/albums?include_groups=album,single,compilation",
+                # Spotify's maximum page size for this endpoint
+                limit=10,
+            ):
+                if item and item["id"]:
+                    albums.append(parse_album(item, self))
+                if len(albums) >= ARTIST_ALBUMS_LIMIT:
+                    break
         except MediaNotFoundError:
             self.logger.warning("Unable to fetch albums for artist %s", prov_artist_id)
             return []
+        return albums
 
     @use_cache(
         86400 * 14,  # 14 days
@@ -884,12 +904,15 @@ class SpotifyProvider(MusicProvider):
         track_uris = []
         for pos in positions_to_remove:
             uri = f"playlists/{prov_playlist_id}/items"
-            spotify_result = await self._get_data(uri, limit=1, offset=pos - 1)
+            spotify_result = await self._get_data(
+                uri, limit=1, offset=pos - 1, additional_types=PLAYLIST_ITEM_TYPES
+            )
             for item in spotify_result["items"]:
-                track_data = item and (item.get("item") or item.get("track"))
-                if not (track_data and track_data.get("id")):
+                item_data = item and (item.get("item") or item.get("track"))
+                if not (item_data and item_data.get("id")):
                     continue
-                track_uris.append({"uri": f"spotify:track:{track_data['id']}"})
+                item_type = "episode" if item_data.get("type") == "episode" else "track"
+                track_uris.append({"uri": f"spotify:{item_type}:{item_data['id']}"})
         data = {"items": track_uris}
         await self._delete_data(f"playlists/{prov_playlist_id}/items", data=data)
 

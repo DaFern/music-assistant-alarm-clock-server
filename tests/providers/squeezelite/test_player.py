@@ -11,7 +11,7 @@ import pytest
 from aioslimproto.models import EventType as SlimEventType
 from aioslimproto.models import PlayerState as SlimPlayerState
 from aioslimproto.models import SlimEvent
-from music_assistant_models.enums import MediaType, PlaybackState
+from music_assistant_models.enums import MediaType, PlaybackState, PlayerType
 from music_assistant_models.player import PlayerMedia
 
 from music_assistant.constants import (
@@ -133,6 +133,27 @@ def test_is_protocol_only_device(device_model: str, expected: bool) -> None:
     assert is_protocol_only_device(device_model) is expected
 
 
+@pytest.mark.parametrize("device_model", ["SqueezeLite", "WiiM Player"])
+async def test_stop_leaves_the_output_on(device_model: str) -> None:
+    """A stop only stops the client, also for a protocol-only device such as a WiiM."""
+    player, mass = _player_with_mocked_mass()
+    use_real_create_task(mass)
+    player.multi_client_stream = None
+    player._attr_type = (
+        PlayerType.PROTOCOL if is_protocol_only_device(device_model) else PlayerType.PLAYER
+    )
+    client = MagicMock(device_model=device_model, stop=AsyncMock(), power=AsyncMock())
+
+    with (
+        patch.object(player, "_get_sync_clients", return_value=[client]),
+        patch.object(player, "update_state"),
+    ):
+        await player.stop()
+
+    client.stop.assert_awaited_once()
+    client.power.assert_not_awaited()
+
+
 async def test_regroup_supersedes_pending_resume() -> None:
     """A member removed and re-added while the leader is busy restarts the leader once."""
     player, mass = _player_with_mocked_mass()
@@ -166,6 +187,32 @@ async def test_regroup_supersedes_pending_resume() -> None:
         await asyncio.gather(*mass._tracked_tasks.values(), return_exceptions=True)
 
     assert resumed == ["leader"]
+
+
+async def test_set_members_removes_several_members_at_once() -> None:
+    """All members passed in one removal call leave the group and are stopped."""
+    player, _mass = _player_with_mocked_mass()
+    player._player_id = "leader"
+    player._attr_group_members = ["leader", "member_1", "member_2", "member_3"]
+    player.client = MagicMock(player_id="leader")
+    members = {
+        member_id: MagicMock(player_id=member_id, state=SlimPlayerState.PLAYING, stop=AsyncMock())
+        for member_id in ("member_1", "member_2", "member_3")
+    }
+    player._provider = MagicMock()
+    player._provider.slimproto.get_player.side_effect = members.get
+
+    with (
+        patch.object(SqueezelitePlayer, "synced_to", new_callable=PropertyMock, return_value=None),
+        patch.object(SqueezelitePlayer, "state", new_callable=PropertyMock),
+        patch.object(player, "update_state"),
+    ):
+        await player.set_members(player_ids_to_remove=["member_1", "member_2"])
+
+    assert player.group_members == ["leader", "member_3"]
+    members["member_1"].stop.assert_awaited_once()
+    members["member_2"].stop.assert_awaited_once()
+    members["member_3"].stop.assert_not_called()
 
 
 async def test_play_media_resets_elapsed_anchor() -> None:

@@ -60,6 +60,7 @@ from music_assistant.providers.sendspin.helpers import (
 )
 
 from .constants import (
+    CAST_APP_SYNC_TIMEOUT,
     CAST_STATUS_REFRESH_TIMEOUT,
     CONF_SENDSPIN_OPT_OUT_PENDING,
     CONF_SENDSPIN_UNSUPPORTED,
@@ -117,6 +118,7 @@ class SendspinCastController(BaseController):
         logger: logging.Logger,
         on_fatal_audio_error: Callable[[], None] | None = None,
         on_cast_connected: Callable[[], None] | None = None,
+        on_cast_synced: Callable[[], None] | None = None,
     ) -> None:
         """
         Initialize the controller.
@@ -124,11 +126,13 @@ class SendspinCastController(BaseController):
         :param logger: Logger to forward Cast receiver messages to.
         :param on_fatal_audio_error: Callback when Cast app reports audio is unsupported.
         :param on_cast_connected: Callback when Cast app reports it connected to Sendspin.
+        :param on_cast_synced: Callback for each report that the Cast app's clock is synchronized.
         """
         super().__init__(SENDSPIN_CAST_NAMESPACE)
         self._log = logger
         self._on_fatal_audio_error = on_fatal_audio_error
         self._on_cast_connected = on_cast_connected
+        self._on_cast_synced = on_cast_synced
 
     def receive_message(self, _message: CastMessage, data: dict[str, Any]) -> bool:
         """
@@ -166,6 +170,8 @@ class SendspinCastController(BaseController):
                 self._on_fatal_audio_error()
         elif state == "connected" and self._on_cast_connected:
             self._on_cast_connected()
+        elif (data.get("sync") or {}).get("synced") and self._on_cast_synced:
+            self._on_cast_synced()
         return True
 
 
@@ -245,6 +251,16 @@ def _build_bridge_hello(cast_player: ChromecastPlayer, bridge_client_id: str) ->
     )
 
 
+def _resolve_pending(future: asyncio.Future[None]) -> None:
+    """
+    Resolve a future, unless it was resolved or cancelled meanwhile.
+
+    :param future: The future to resolve.
+    """
+    if not future.done():
+        future.set_result(None)
+
+
 async def _apply_fatal_disconnect(client: SendspinClient, logger: logging.Logger) -> None:
     """Tear down playback for a dead Cast client: solo → stop, grouped → ungroup."""
     try:
@@ -307,7 +323,8 @@ class SendspinChromecastBridge:
 
         If the Sendspin Cast app is running and connected to the Sendspin server,
         return a future that's already resolved so callers don't wait 30s for a
-        "connected" status that won't fire again.
+        "connected" status that won't fire again. Otherwise it resolves once the app
+        can play what it receives.
         """
         prior = self._cast_app_ready
         if prior is not None and not prior.done():
@@ -457,6 +474,7 @@ class SendspinChromecastBridge:
             self.logger,
             on_fatal_audio_error=self._on_cast_fatal_audio_error,
             on_cast_connected=self._on_cast_connected,
+            on_cast_synced=self._on_cast_synced,
         )
         self.cast_player.cc.register_handler(self._log_controller)
 
@@ -554,10 +572,24 @@ class SendspinChromecastBridge:
         """Handle Cast app "connected" status (called from socket thread)."""
         self.mass.loop.call_soon_threadsafe(self._mark_cast_app_connected)
 
+    def _on_cast_synced(self) -> None:
+        """Handle a Cast app "clock synchronized" report (called from socket thread)."""
+        # reported every second for as long as the app runs
+        if (ready := self._cast_app_ready) is not None and not ready.done():
+            self.mass.loop.call_soon_threadsafe(self._mark_cast_app_synced)
+
     def _mark_cast_app_connected(self) -> None:
-        """Mark the Cast app as connected and resolve any pending future."""
+        """Mark the Cast app as connected, and give it time to synchronize its clock."""
         self._cast_app_connected = True
-        self._resolve_cast_app_ready(None)
+        # The app does not play audio that arrives before its clock is synchronized, and a
+        # short clip arrives in full before then, so connected alone is not ready yet.
+        if (ready := self._cast_app_ready) is not None and not ready.done():
+            self.mass.loop.call_later(CAST_APP_SYNC_TIMEOUT, _resolve_pending, ready)
+
+    def _mark_cast_app_synced(self) -> None:
+        """Resolve any pending future, unless the report is from an app that is going away."""
+        if self.is_cast_app_serving:
+            self._resolve_cast_app_ready(None)
 
     def _resolve_cast_app_ready(self, error: BaseException | None) -> None:
         """
@@ -840,7 +872,7 @@ class SendspinBridgeManager(SendspinBridgeManagerBase[SendspinChromecastBridge])
         super().__init__(provider)
         self._rebridge_unsubs: dict[str, Callable[[], None]] = {}
         self._claimed_clients: dict[str, str] = {}
-        self._blocklist_log_state: dict[str, tuple[str, str]] = {}
+        self._skip_log_state: dict[str, tuple[str, ...]] = {}
         self._pending_bridge_evaluations: set[str] = set()
         self._unsubs.append(
             self.mass.players.subscribe_player_state_update(self._on_player_state_updated)
@@ -917,7 +949,7 @@ class SendspinBridgeManager(SendspinBridgeManagerBase[SendspinChromecastBridge])
                 unsub()
         self._rebridge_unsubs.clear()
         self._claimed_clients.clear()
-        self._blocklist_log_state.clear()
+        self._skip_log_state.clear()
         self._pending_bridge_evaluations.clear()
         await super().close()
 
@@ -973,22 +1005,29 @@ class SendspinBridgeManager(SendspinBridgeManagerBase[SendspinChromecastBridge])
             cast_player.player_id, CONF_SENDSPIN_UNSUPPORTED
         ):
             # the receiver told us it cannot run the Sendspin client, so do not offer it
+            if self._skip_log_state.get(cast_player.player_id) != ("unsupported",):
+                self.logger.info(
+                    "Skipping Sendspin Cast bridge for %s — device reported it cannot run "
+                    "Sendspin (AudioContext not available); remove the player to retry",
+                    cast_player.display_name,
+                )
+                self._skip_log_state[cast_player.player_id] = ("unsupported",)
             return False
 
         manufacturer = cast_player.device_info.manufacturer or ""
         model = cast_player.device_info.model or ""
         if is_sendspin_cast_blocked(manufacturer, model):
             blocklist_state = (manufacturer, model)
-            if self._blocklist_log_state.get(cast_player.player_id) != blocklist_state:
+            if self._skip_log_state.get(cast_player.player_id) != blocklist_state:
                 self.logger.debug(
                     "Skipping Sendspin Cast bridge for %s (%s / %s) — device is blocklisted",
                     cast_player.display_name,
                     manufacturer,
                     model,
                 )
-                self._blocklist_log_state[cast_player.player_id] = blocklist_state
+                self._skip_log_state[cast_player.player_id] = blocklist_state
             return False
-        self._blocklist_log_state.pop(cast_player.player_id, None)
+        self._skip_log_state.pop(cast_player.player_id, None)
 
         # Prefer the airplay bridge over the cast bridge: the Cast receiver
         # pipeline is fragile on many (especially 3rd-party) devices. Hard-deny

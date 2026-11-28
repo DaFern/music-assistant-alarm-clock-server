@@ -41,6 +41,7 @@ class QueueSyncMixin:
         play_queue_item_ids: dict[int, int]
         _last_synced_ma_queue_length: int
         _last_synced_ma_queue_keys: list[str]
+        _queue_sync_lock: asyncio.Lock
 
         async def _broadcast_timeline(self) -> None: ...
 
@@ -342,13 +343,13 @@ class QueueSyncMixin:
         else:
             LOGGER.debug("No tracks after current track in Plex queue")
 
-    async def _create_plex_playqueue_from_ma(self) -> None:
-        """Create a new Plex PlayQueue mirroring the current MA queue."""
+    async def _create_plex_playqueue_from_ma(self) -> bool:
+        """Create a Plex PlayQueue and report whether its mappings were synchronized."""
         ma_queue = self.provider.mass.player_queues.get(self._ma_player_id)  # type: ignore[arg-type]
         queue_items = self.provider.mass.player_queues.items(self._ma_player_id)  # type: ignore[arg-type]
 
         if not ma_queue or not queue_items:
-            return
+            return False
 
         async def fetch_plex_item(plex_key: str) -> object | None:
             """Fetch a single Plex item."""
@@ -359,27 +360,35 @@ class QueueSyncMixin:
                     return plex_server.fetchItem(plex_key)
 
                 return await asyncio.to_thread(fetch_item)
-            except Exception as e:
-                LOGGER.debug(f"Failed to fetch Plex item {plex_key}: {e}")
+            except Exception as err:
+                LOGGER.warning(
+                    "Could not resolve Plex queue item for player %s (%s)",
+                    self._ma_player_id,
+                    type(err).__name__,
+                )
                 return None
 
         fetch_tasks = []
-        for item in queue_items:
+        plex_positions = []
+        for index, item in enumerate(queue_items):
             if plex_key := plex_key_for_item(item.media_item, self.provider.instance_id):
                 fetch_tasks.append(fetch_plex_item(plex_key))
+                plex_positions.append(index)
 
         plex_items = []
         if fetch_tasks:
-            fetched_items = await asyncio.gather(*fetch_tasks, return_exceptions=True)
+            fetched_items = await asyncio.gather(*fetch_tasks)
+            if any(item is None for item in fetched_items):
+                return False
             plex_items = [item for item in fetched_items if item is not None]
 
         if not plex_items:
             LOGGER.debug("No Plex tracks in MA queue, skipping PlayQueue creation")
-            return
+            return False
 
         start_item = None
-        if ma_queue.current_index is not None and ma_queue.current_index < len(plex_items):
-            start_item = plex_items[ma_queue.current_index]
+        if ma_queue.current_index in plex_positions:
+            start_item = plex_items[plex_positions.index(ma_queue.current_index)]
 
         plex_server = self.plex_server
 
@@ -397,11 +406,8 @@ class QueueSyncMixin:
 
             # `if playqueue:` would route through plexapi's __len__ (playQueueTotalCount),
             # which can be None for continuous/radio queues, so test identity instead.
-            if playqueue is not None:
-                self.play_queue_id = str(playqueue.playQueueID)
-                self.play_queue_version = playqueue.playQueueVersion
-
-                self.play_queue_item_ids = self._play_queue_item_ids_by_position(playqueue)
+            if playqueue is not None and playqueue.items:
+                item_ids = self._play_queue_item_ids_by_position(playqueue)
                 total_count = playqueue.playQueueTotalCount
                 if total_count and len(playqueue.items) < total_count:
                     # the create response only holds a window of the queue
@@ -411,13 +417,35 @@ class QueueSyncMixin:
                         playQueueID=playqueue.playQueueID,
                         window=CREATED_QUEUE_WINDOW,
                     )
-                    self.play_queue_item_ids = self._play_queue_item_ids_by_position(playqueue)
+                    item_ids = self._play_queue_item_ids_by_position(playqueue)
+
+                self.play_queue_id = str(playqueue.playQueueID)
+                self.play_queue_version = playqueue.playQueueVersion
+                self.play_queue_item_ids = {
+                    plex_positions[index]: item_id
+                    for index, item_id in item_ids.items()
+                    if index < len(plex_positions)
+                }
 
                 LOGGER.info(
-                    f"Created Plex PlayQueue {self.play_queue_id} with {len(plex_items)} tracks"
+                    "Created Plex PlayQueue %s for player %s with %s tracks",
+                    self.play_queue_id,
+                    self._ma_player_id,
+                    len(plex_items),
                 )
-        except Exception:
-            LOGGER.exception("Error creating Plex PlayQueue")
+                return True
+        except Exception as err:
+            # A POST may already have replaced the previous queue before a follow-up
+            # GET fails. Never advertise old or partially installed queue identifiers.
+            LOGGER.warning(
+                "Could not synchronize Plex queue for player %s (%s); "
+                "leaving queue eligible for a later sync",
+                self._ma_player_id,
+                type(err).__name__,
+            )
+        self.play_queue_id = None
+        self.play_queue_item_ids = {}
+        return False
 
     def _play_queue_item_ids_by_position(self, playqueue: PlayQueue) -> dict[int, int]:
         """Map each queue position in a (windowed) play queue to its playQueueItemID."""
@@ -439,15 +467,28 @@ class QueueSyncMixin:
         from Plex apps without waiting for the next queue change. No-op if the queue is
         empty.
         """
-        if not self._ma_player_id:
-            return
-        if not self.provider.mass.player_queues.items(self._ma_player_id):
-            return
-        try:
-            await self._create_plex_playqueue_from_ma()
-            self._remember_synced_queue(self._ma_player_id)
-        except Exception as e:
-            LOGGER.debug(f"Failed to sync initial queue to Plex on startup: {e}")
+        await self._sync_ma_queue_to_plex()
+
+    async def _sync_ma_queue_to_plex(self) -> None:
+        """Serialize this player's synchronization and remember only successful snapshots."""
+        async with self._queue_sync_lock:
+            if not self._ma_player_id or self._updating_from_plex:
+                return
+            if not self.provider.mass.player_queues.items(self._ma_player_id):
+                return
+            current_keys = self._collect_synced_keys(self._ma_player_id)
+            if (
+                len(current_keys) == self._last_synced_ma_queue_length
+                and current_keys == self._last_synced_ma_queue_keys
+            ):
+                return
+            if await self._create_plex_playqueue_from_ma():
+                self._remember_synced_queue(self._ma_player_id, current_keys)
+            else:
+                self.play_queue_id = None
+                self.play_queue_item_ids = {}
+                self._last_synced_ma_queue_length = -1
+                self._last_synced_ma_queue_keys = []
 
     async def _handle_state_event(self, event: MassEvent) -> None:
         """Forward an MA player/queue state change to the subscribed Plex controllers."""
@@ -471,27 +512,7 @@ class QueueSyncMixin:
         if self._updating_from_plex:
             return
 
-        if not self.provider.mass.player_queues.items(self._ma_player_id):
-            return
-
-        current_keys = self._collect_synced_keys(self._ma_player_id)
-
-        if (
-            len(current_keys) == self._last_synced_ma_queue_length
-            and current_keys == self._last_synced_ma_queue_keys
-        ):
-            LOGGER.debug("MA queue matches last synced state, skipping Plex sync")
-            return
-
-        LOGGER.info(
-            f"MA queue changed: {self._last_synced_ma_queue_length} -> {len(current_keys)} items"
-        )
-
-        try:
-            await self._create_plex_playqueue_from_ma()
-            self._remember_synced_queue(self._ma_player_id, current_keys)
-        except Exception as e:
-            LOGGER.debug(f"Error creating Plex PlayQueue: {e}")
+        await self._sync_ma_queue_to_plex()
 
         try:
             await self._broadcast_timeline()

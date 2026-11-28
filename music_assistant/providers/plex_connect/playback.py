@@ -31,7 +31,7 @@ class PlaybackMixin:
 
         async def _broadcast_timeline(self) -> None: ...
 
-        async def _create_plex_playqueue_from_ma(self) -> None: ...
+        async def _sync_ma_queue_to_plex(self) -> None: ...
 
         def _remember_synced_queue(
             self, player_id: str, keys: list[str] | None = None
@@ -254,7 +254,6 @@ class PlaybackMixin:
             # MA shuffles the queue asynchronously; give it a moment then sync the
             # new order back to Plex so Plexamp sees the updated play queue.
             await asyncio.sleep(0.2)
-            await self._create_plex_playqueue_from_ma()
-            self._remember_synced_queue(self._ma_player_id)
+            await self._sync_ma_queue_to_plex()
 
         return web.Response(status=200)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import platform
 import time
@@ -14,6 +15,7 @@ from music_assistant_models.enums import EventType
 from .gdm import PlexGDMAdvertiser
 from .playback import PlaybackMixin
 from .plextv import build_version, compute_client_id
+from .queue_client import PlayerQueueClient
 from .queue_commands import QueueCommandsMixin
 from .queue_sync import QueueSyncMixin
 from .timeline import TimelineMixin
@@ -127,7 +129,6 @@ class PlexRemoteControlServer(QueueCommandsMixin, PlaybackMixin, QueueSyncMixin,
         :param device_class: Device class (speaker, phone, tablet, stb, tv, pc, cloud).
         """
         self.provider = plex_provider
-        self.plex_server = plex_provider._plex_server
         self.port = port
         self.client_id = client_id or plex_provider.instance_id
         self.device_class = device_class
@@ -144,6 +145,7 @@ class PlexRemoteControlServer(QueueCommandsMixin, PlaybackMixin, QueueSyncMixin,
         # Track MA queue state to detect when we need to sync to Plex
         self._last_synced_ma_queue_length: int = 0
         self._last_synced_ma_queue_keys: list[str] = []
+        self._queue_sync_lock = asyncio.Lock()
 
         self._ma_player_id = ma_player_id
 
@@ -164,6 +166,9 @@ class PlexRemoteControlServer(QueueCommandsMixin, PlaybackMixin, QueueSyncMixin,
             "X-Plex-Platform": "Music Assistant",
             "X-Plex-Platform-Version": platform.release(),
         }
+        # Multiple players share the provider's authenticated PlexServer. Queue requests
+        # must use the advertised player identity without mutating that shared object.
+        self.plex_server = PlayerQueueClient(plex_provider._plex_server, self.headers)
 
         self._setup_routes()
 

@@ -34,6 +34,7 @@ class QueueCommandsMixin:
 
     if TYPE_CHECKING:
         provider: PlexProvider
+        plex_server: Any
         _ma_player_id: str | None
         _updating_from_plex: bool
         play_queue_id: str | None
@@ -64,7 +65,7 @@ class QueueCommandsMixin:
             self, player_id: str, keys: list[str] | None = None
         ) -> list[str]: ...
 
-        async def _create_plex_playqueue_from_ma(self) -> None: ...
+        async def _sync_ma_queue_to_plex(self) -> None: ...
 
     async def _play_single_track(self, player_id: str, key: str) -> None:
         """
@@ -95,7 +96,7 @@ class QueueCommandsMixin:
         :return: A PlayQueue whose items list contains the tracks (capped), or None.
         """
         page_size = 200
-        plex_server = self.provider._plex_server
+        plex_server = self.plex_server
 
         def fetch_initial() -> PlayQueue:
             # own=True transfers ownership of this queue to MA so we can control it fully.
@@ -276,8 +277,7 @@ class QueueCommandsMixin:
             async def _apply_shuffle_deferred() -> None:
                 await self.provider.mass.player_queues.set_shuffle(player_id, True)
                 await asyncio.sleep(0.2)
-                await self._create_plex_playqueue_from_ma()
-                self._remember_synced_queue(player_id)
+                await self._sync_ma_queue_to_plex()
 
             self.provider.mass.create_task(_apply_shuffle_deferred())
             return True
@@ -517,9 +517,9 @@ class QueueCommandsMixin:
                 return web.Response(status=500, text="No player assigned to this server")
 
             def create_queue() -> PlayQueue:
-                item = self.provider._plex_server.fetchItem(uri)
+                item = self.plex_server.fetchItem(uri)
                 return PlayQueue.create(
-                    self.provider._plex_server,
+                    self.plex_server,
                     item,
                     shuffle=1 if shuffle else 0,
                     continuous=1 if continuous else 0,

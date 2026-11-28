@@ -21,6 +21,7 @@ class _QueueHandler(QueueCommandsMixin):
     def __init__(self) -> None:
         self.provider = Mock()
         self.provider._plex_server = Mock()
+        self.plex_server = self.provider._plex_server
         self._ma_player_id = "player1"
         self._updating_from_plex = False
         self.play_queue_id = None

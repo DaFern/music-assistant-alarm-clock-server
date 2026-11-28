@@ -58,7 +58,7 @@ def _make_provider(plex_artist: _FakePlexArtist) -> Any:
     """Create a PlexProvider that resolves any artist id to the given stub."""
     mock_config = MagicMock()
     mock_config.instance_id = "plex_instance_1"
-    mock_config.get_value = lambda key: "INFO" if key == "log_level" else None
+    mock_config.get_value = lambda key, default=None: "INFO" if key == "log_level" else default
     mock_manifest = MagicMock()
     mock_manifest.domain = "plex"
 

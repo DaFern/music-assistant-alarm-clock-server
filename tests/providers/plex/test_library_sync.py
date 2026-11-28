@@ -143,7 +143,7 @@ def _make_provider(library_type: str = LIBRARY_TYPE_MUSIC, import_collections: b
         "log_level": "INFO",
         CONF_IMPORT_COLLECTIONS: import_collections,
     }
-    mock_config.get_value = lambda key: config_values.get(key)
+    mock_config.get_value = lambda key, default=None: config_values.get(key, default)
 
     setup_data = {"library_type": library_type, "token": "local_auth"}
     mock_mass.config.get = lambda key, default=None: (

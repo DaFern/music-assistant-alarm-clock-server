@@ -84,6 +84,14 @@
         "myplex": "Plex account (recommended)",
         "local": "Local username and password"
       }
+    },
+    "plex_profile_id": {
+      "label": "Plex Home profile",
+      "description": "Choose whose libraries, playlists and listening state this source uses."
+    },
+    "plex_profile_pin": {
+      "label": "Profile PIN",
+      "description": "Enter this profile's four-digit PIN. The PIN is not saved."
     }
   },
   "setup_flow": {
@@ -108,17 +116,35 @@
     "loading_libraries": {
       "progress_text": "Loading libraries from your Plex server..."
     },
+    "loading_profiles": {
+      "progress_text": "Loading Plex Home profiles..."
+    },
+    "profile": {
+      "title": "Choose a Plex Home profile",
+      "description": "This source will use the selected profile's access and personal playlists."
+    },
+    "profile_pin": {
+      "title": "Unlock this Plex Home profile",
+      "description": "Enter the selected profile's PIN to authorize this source."
+    },
+    "authorizing_profile": {
+      "progress_text": "Authorizing the selected Plex Home profile..."
+    },
     "library": {
       "title": "Choose a library",
       "description": "Pick the Plex library to use and whether it holds music, audiobooks, or podcasts."
     },
     "abort": {
-      "myplex_auth_failed": "Could not complete sign-in with your Plex account. Please try again."
+      "myplex_auth_failed": "Could not complete sign-in with your Plex account. Please try again.",
+      "profile_reauthorization_required": "Could not verify the Plex Home profile. Sign in again and authorize that profile.",
+      "profile_unavailable": "This source's Plex Home profile is no longer available to the account you signed in with. Its identity has not been changed."
     }
   },
   "errors": {
     "no_libraries": "No compatible libraries were found on this Plex server.",
-    "server_access_denied": "The Plex account you signed in with has no verified access to this Plex server. Check that the server is shared with this account, then sign in again."
+    "server_access_denied": "The selected Plex account or Home profile has no verified access to this Plex server. Check its server access, then sign in again.",
+    "profile_unavailable": "Select an available Plex Home profile.",
+    "invalid_profile_pin": "Enter the correct four-digit PIN for this profile."
   },
   "manifest": {
     "description": "Stream your personal music, podcasts, and radio via your Plex media server."

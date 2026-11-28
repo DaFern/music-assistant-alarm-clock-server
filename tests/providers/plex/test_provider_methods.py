@@ -46,7 +46,7 @@ def _make_provider(library_type: str = LIBRARY_TYPE_MUSIC) -> Any:
             self.value = val
 
     mock_config.values = {k: MockValue(v) for k, v in mock_config_values.items()}
-    mock_config.get_value = lambda key: mock_config_values.get(key)
+    mock_config.get_value = lambda key, default=None: mock_config_values.get(key, default)
 
     # the auth token + library type are read via get_setup_value (setup_data store)
     setup_data = {"library_type": library_type, "token": "local_auth"}

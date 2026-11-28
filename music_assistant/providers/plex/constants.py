@@ -9,6 +9,9 @@ CONF_ACTION_LIBRARY = "library"
 CONF_ACTION_GDM = "gdm"
 
 CONF_AUTH_TOKEN = "token"
+CONF_PROFILE_ID = "plex_profile_id"
+CONF_PROFILE_NAME = "plex_profile_name"
+CONF_PROFILE_PIN = "plex_profile_pin"
 CONF_LIBRARY_ID = "library_id"
 CONF_LOCAL_SERVER_IP = "local_server_ip"
 CONF_LOCAL_SERVER_PORT = "local_server_port"
@@ -57,6 +60,10 @@ RECOMMENDATIONS_HUB_PARAMS = (
 # error messages (templates use str.format)
 ERR_INVALID_CREDENTIALS = "Invalid login credentials"
 ERR_AUTH_FAILED = "Authentication failed"
+ERR_PROFILE_AUTH_FAILED = (
+    "Plex profile authorization is missing, expired, or no longer matches this source. "
+    "Reauthorize the selected Plex Home profile."
+)
 ERR_SERVER_ACCESS_DENIED = "No verified access to the Plex server for this Plex account: {reason}"
 ERR_MYPLEX_AUTH_FAILED = "Authentication to MyPlex failed"
 ERR_MYPLEX_TOKEN_NOT_RECEIVED = "Authentication to MyPlex failed: token not received"

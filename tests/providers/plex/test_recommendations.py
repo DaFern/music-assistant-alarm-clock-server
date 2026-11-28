@@ -64,7 +64,7 @@ def _make_provider(hubs: list[_FakeHub]) -> tuple[Any, list[asyncio.Future[Any]]
         "hub_items_limit": 10,
         "extended_recommendations": False,
     }
-    mock_config.get_value = lambda key: config_values.get(key)
+    mock_config.get_value = lambda key, default=None: config_values.get(key, default)
     mock_manifest = MagicMock()
     mock_manifest.type = "music"
     mock_manifest.domain = "plex"

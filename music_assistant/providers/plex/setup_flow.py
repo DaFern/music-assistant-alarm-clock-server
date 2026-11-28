@@ -7,7 +7,9 @@ from typing import TYPE_CHECKING
 
 from music_assistant_models.config_entries import ConfigEntry, ConfigValueOption
 from music_assistant_models.enums import ConfigEntryType
+from plexapi.exceptions import PlexApiException
 from plexapi.myplex import MyPlexPinLogin
+from requests import RequestException
 
 from music_assistant.models.setup_flow import AbortFlow, SetupFlowError
 
@@ -19,6 +21,9 @@ from .constants import (
     CONF_LOCAL_SERVER_PORT,
     CONF_LOCAL_SERVER_SSL,
     CONF_LOCAL_SERVER_VERIFY_CERT,
+    CONF_PROFILE_ID,
+    CONF_PROFILE_NAME,
+    CONF_PROFILE_PIN,
 )
 from .helpers import (
     CONF_LIBRARY_TYPE,
@@ -28,6 +33,12 @@ from .helpers import (
     PlexServerAccessError,
     discover_local_servers,
     get_section_info,
+)
+from .profiles import (
+    PlexProfileAuthError,
+    PlexProfilePinError,
+    authorize_home_profile,
+    get_home_profiles,
 )
 
 if TYPE_CHECKING:
@@ -58,6 +69,8 @@ async def run_setup(session: SetupSession) -> None:
     server = await _collect_server(session, setup_data, discovered)
     # authenticate once: MyPlex OAuth is expensive to repeat on a retry
     token = await _authenticate(session)
+    identity = await _select_profile(session, token, setup_data)
+    token = str(identity[CONF_AUTH_TOKEN])
     errors: dict[str, str] | None = None
     while True:
         if errors is not None:
@@ -83,16 +96,24 @@ async def run_setup(session: SetupSession) -> None:
             # user it is shared with as its owner
             errors = {"base": "server_access_denied"}
             continue
+        except PlexApiException, RequestException:
+            if identity.get(CONF_PROFILE_ID):
+                raise AbortFlow("profile_reauthorization_required") from None
+            raise
         if not sections:
             errors = {"base": "no_libraries"}
             continue
         library_id, library_type = await _collect_library(
-            session, sections, setup_data, session.context.instance_id
+            session,
+            sections,
+            setup_data,
+            session.context.instance_id,
+            str(identity.get(CONF_PROFILE_ID) or "") or None,
         )
         try:
             await session.finish(
                 {
-                    CONF_AUTH_TOKEN: token,
+                    **identity,
                     **server,
                     CONF_LIBRARY_ID: library_id,
                     CONF_LIBRARY_TYPE: library_type,
@@ -215,15 +236,101 @@ async def _poll_myplex_token(plex_auth: MyPlexPinLogin) -> str | None:
     return str(plex_auth.token) if plex_auth.token else None
 
 
+async def _select_profile(
+    session: SetupSession, token: str, setup_data: dict[str, ConfigValueType]
+) -> dict[str, ConfigValueType]:
+    """Select and authorize a Plex Home identity before discovering any libraries."""
+    previous_id = str(setup_data.get(CONF_PROFILE_ID) or "")
+    if token == AUTH_TOKEN_UNAUTH:
+        if previous_id:
+            raise AbortFlow("profile_reauthorization_required")
+        return {CONF_AUTH_TOKEN: token}
+    try:
+        account, profiles = await session.progress_until(
+            asyncio.to_thread(get_home_profiles, token),
+            step_id="loading_profiles",
+            text="loading_profiles",
+            expires_in=60,
+        )
+    except PlexProfileAuthError:
+        raise AbortFlow("profile_reauthorization_required") from None
+    available = {profile.profile_id: profile for profile in profiles}
+    if previous_id and previous_id not in available:
+        raise AbortFlow("profile_unavailable")
+    selected_id = previous_id or str(account.id)
+    errors: dict[str, str] | None = None
+    while True:
+        if len(profiles) > 1:
+            values = await session.form(
+                [
+                    ConfigEntry(
+                        key=CONF_PROFILE_ID,
+                        type=ConfigEntryType.STRING,
+                        required=True,
+                        value=selected_id,
+                        options=[
+                            ConfigValueOption(title=profile.name, value=profile.profile_id)
+                            for profile in profiles
+                        ],
+                    )
+                ],
+                step_id="profile",
+                errors=errors,
+            )
+            selected_id = str(values.get(CONF_PROFILE_ID) or "")
+        if selected_id not in available:
+            errors = {CONF_PROFILE_ID: "profile_unavailable"}
+            continue
+        profile = available[selected_id]
+        pin: str | None = None
+        pin_errors: dict[str, str] | None = None
+        while True:
+            if profile.protected:
+                values = await session.form(
+                    [
+                        ConfigEntry(
+                            key=CONF_PROFILE_PIN,
+                            type=ConfigEntryType.SECURE_STRING,
+                            required=True,
+                        )
+                    ],
+                    step_id="profile_pin",
+                    errors=pin_errors,
+                )
+                pin = str(values.get(CONF_PROFILE_PIN) or "")
+            try:
+                selected = await session.progress_until(
+                    asyncio.to_thread(authorize_home_profile, account, profile, pin),
+                    step_id="authorizing_profile",
+                    text="authorizing_profile",
+                    expires_in=60,
+                )
+            except PlexProfilePinError:
+                pin_errors = {CONF_PROFILE_PIN: "invalid_profile_pin"}
+                continue
+            except PlexProfileAuthError:
+                raise AbortFlow("profile_reauthorization_required") from None
+            return {
+                CONF_AUTH_TOKEN: str(selected.authToken),
+                CONF_PROFILE_ID: profile.profile_id,
+                CONF_PROFILE_NAME: profile.name,
+            }
+
+
 async def _collect_library(
     session: SetupSession,
     sections: list[PlexSectionInfo],
     setup_data: dict[str, ConfigValueType],
     instance_id: str | None,
+    profile_id: str | None = None,
 ) -> tuple[str, str]:
     """Show the library-selection form (with smart defaults) and return (library_id, type)."""
-    used_libraries, has_audiobook_provider = _claimed_libraries(session.mass, instance_id)
+    used_libraries, has_audiobook_provider = _claimed_libraries(
+        session.mass, instance_id, profile_id
+    )
     prefilled_library = setup_data.get(CONF_LIBRARY_ID)
+    if profile_id and not any(section.display_name == prefilled_library for section in sections):
+        prefilled_library = None
     default_library, suggested_type = _default_library_selection(
         sections,
         used_libraries,
@@ -263,7 +370,9 @@ async def _collect_library(
     return str(values[CONF_LIBRARY_ID]), str(values[CONF_LIBRARY_TYPE])
 
 
-def _claimed_libraries(mass: MusicAssistant, instance_id: str | None) -> tuple[set[str], bool]:
+def _claimed_libraries(
+    mass: MusicAssistant, instance_id: str | None, profile_id: str | None = None
+) -> tuple[set[str], bool]:
     """
     Return the libraries already claimed by other plex instances (and if an audiobook one exists).
 
@@ -272,14 +381,27 @@ def _claimed_libraries(mass: MusicAssistant, instance_id: str | None) -> tuple[s
 
     :param mass: The MusicAssistant instance.
     :param instance_id: The instance being configured (excluded from the claim scan).
+    :param profile_id: Limit suggestions to this identity when configuring a bound profile.
     """
     used_libraries: set[str] = set()
     has_audiobook_provider = False
     for prov_id, prov_conf in mass.config.get("providers", {}).items():
         if prov_conf.get("domain") != "plex" or prov_id == instance_id:
             continue
-        prov_setup = prov_conf.get("setup_data", {})
-        prov_values = prov_conf.get("values", {})
+        if (
+            profile_id
+            and mass.config.get_provider_setup_value(prov_id, CONF_PROFILE_ID) != profile_id
+        ):
+            continue
+        if profile_id:
+            prov_setup = {
+                key: mass.config.get_provider_setup_value(prov_id, key)
+                for key in (CONF_LIBRARY_ID, CONF_LIBRARY_TYPE)
+            }
+            prov_values: dict[str, ConfigValueType] = {}
+        else:
+            prov_setup = prov_conf.get("setup_data", {})
+            prov_values = prov_conf.get("values", {})
         if lib_val := (prov_setup.get(CONF_LIBRARY_ID) or prov_values.get(CONF_LIBRARY_ID)):
             used_libraries.add(str(lib_val))
         if LIBRARY_TYPE_AUDIOBOOKS in (

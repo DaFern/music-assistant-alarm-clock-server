@@ -84,12 +84,14 @@ from music_assistant.providers.plex.constants import (
     CONF_PLEX_FAVORITE_THRESHOLD,
     CONF_PLEX_LIKE_RATING,
     CONF_PLEX_UNLIKE_RATING,
+    CONF_PROFILE_ID,
     ERR_ARTIST_INVALID_ID,
     ERR_ARTIST_NOT_FOUND,
     ERR_AUTH_FAILED,
     ERR_INVALID_CREDENTIALS,
     ERR_ITEM_NOT_FOUND,
     ERR_NO_ARTIST_FOR_TRACK,
+    ERR_PROFILE_AUTH_FAILED,
     ERR_SERVER_ACCESS_DENIED,
     ERR_TRACK_NOT_FOUND,
     FAKE_ARTIST_PREFIX,
@@ -115,6 +117,10 @@ from music_assistant.providers.plex.helpers import (
     get_thumbnail_images,
     parse_plex_lyrics_payload,
     resolve_server_auth_token,
+)
+from music_assistant.providers.plex.profiles import (
+    PlexProfileAuthError,
+    verify_profile_identity,
 )
 
 # Public surface of the provider package. With mypy's no_implicit_reexport,
@@ -155,7 +161,11 @@ async def setup(
     """Initialize provider(instance) with given configuration."""
     # the token lives in setup_data for new installs, or (pre-flow) in the legacy config values
     if not (config.setup_data.get(CONF_AUTH_TOKEN) or config.get_value(CONF_AUTH_TOKEN)):
-        raise LoginFailed(ERR_INVALID_CREDENTIALS)
+        raise LoginFailed(
+            ERR_PROFILE_AUTH_FAILED
+            if config.setup_data.get(CONF_PROFILE_ID)
+            else ERR_INVALID_CREDENTIALS
+        )
 
     return PlexProvider(mass, manifest, config, SUPPORTED_FEATURES)
 
@@ -331,13 +341,21 @@ class PlexProvider(RecommendationPayloadMixin, MusicProvider):
                 self._baseurl = plex_server._baseurl
 
             except PlexServerAccessError as err:
+                if self.get_setup_value(CONF_PROFILE_ID):
+                    raise LoginFailed(ERR_PROFILE_AUTH_FAILED) from None
                 raise LoginFailed(ERR_SERVER_ACCESS_DENIED.format(reason=err)) from err
             except plexapi.exceptions.BadRequest as err:
+                if self.get_setup_value(CONF_PROFILE_ID):
+                    raise LoginFailed(ERR_PROFILE_AUTH_FAILED) from None
                 if "Invalid token" in str(err):
                     # the stored token is invalid; surface an auth failure so the user is
                     # sent through the reconfigure (reauth) flow, which overwrites the token
                     raise LoginFailed(ERR_AUTH_FAILED)
                 raise LoginFailed from err
+            except plexapi.exceptions.PlexApiException, requests.RequestException:
+                if self.get_setup_value(CONF_PROFILE_ID):
+                    raise LoginFailed(ERR_PROFILE_AUTH_FAILED) from None
+                raise
             return plex_server
 
         self._myplex_account = await self.get_myplex_account_and_refresh_token(
@@ -1022,15 +1040,32 @@ class PlexProvider(RecommendationPayloadMixin, MusicProvider):
 
     async def get_myplex_account_and_refresh_token(self, auth_token: str) -> MyPlexAccount:
         """Get a MyPlexAccount object and refresh the token if needed."""
+        profile_id = str(self.get_setup_value(CONF_PROFILE_ID) or "")
+        if profile_id and (not auth_token or auth_token == "None"):
+            raise LoginFailed(ERR_PROFILE_AUTH_FAILED)
         if auth_token == AUTH_TOKEN_UNAUTH:
+            if profile_id:
+                raise LoginFailed(ERR_PROFILE_AUTH_FAILED)
             return self._myplex_account
 
         def _refresh_plex_token() -> MyPlexAccount:
-            if self._myplex_account is None:
-                myplex_account = MyPlexAccount(token=auth_token)
-                self._myplex_account = myplex_account
-            self._myplex_account.ping()
-            return self._myplex_account
+            try:
+                if self._myplex_account is None:
+                    myplex_account = MyPlexAccount(token=auth_token)
+                    self._myplex_account = myplex_account
+                self._myplex_account.ping()
+                if profile_id:
+                    verify_profile_identity(self._myplex_account, profile_id)
+                return self._myplex_account
+            except (
+                PlexProfileAuthError,
+                plexapi.exceptions.PlexApiException,
+                requests.RequestException,
+            ):
+                if profile_id:
+                    self._myplex_account = None
+                    raise LoginFailed(ERR_PROFILE_AUTH_FAILED) from None
+                raise
 
         return await asyncio.to_thread(_refresh_plex_token)
 

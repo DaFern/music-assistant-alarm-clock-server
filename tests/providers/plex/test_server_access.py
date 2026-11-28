@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import json
 import logging
+import traceback
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -12,7 +15,10 @@ import requests
 from music_assistant_models.errors import LoginFailed
 from plexapi.exceptions import BadRequest, Unauthorized
 
+from music_assistant.controllers.config.flows import SetupFlowMixin
+from music_assistant.models.setup_flow import AbortFlow
 from music_assistant.providers.plex import PlexProvider
+from music_assistant.providers.plex import setup_flow as plex_setup_flow
 from music_assistant.providers.plex.constants import (
     AUTH_TOKEN_UNAUTH,
     CONF_AUTH_TOKEN,
@@ -358,9 +364,11 @@ async def test_setup_flow_reports_server_access_denied() -> None:
     assert session.finished is not None
 
 
-async def _run_local_setup(plex_server_effects: list[Any]) -> _FlowSession:
+async def _run_local_setup(
+    plex_server_effects: list[Any], session: _FlowSession | None = None
+) -> _FlowSession:
     """Run the setup flow without an account against a Plex server with the given behaviour."""
-    session = _FlowSession()
+    session = session or _FlowSession()
     session.mass.cache.get = AsyncMock(return_value=None)
     session.mass.cache.set = AsyncMock()
     with (
@@ -401,3 +409,52 @@ async def test_setup_flow_reports_server_without_music_library() -> None:
     session = await _run_local_setup([_plex_server(["movie"]), _plex_server(["artist"])])
     assert ("server", {"base": "no_libraries"}) in session.forms
     assert session.finished is not None
+
+
+@pytest.mark.parametrize("instance_id", [None, "existing-plex-source"])
+async def test_local_setup_401_explains_authentication_required(
+    instance_id: str | None,
+) -> None:
+    """Both add and reconfigure flows explain a rejected unauthenticated connection."""
+    session = _FlowSession()
+    session.context.instance_id = instance_id
+    response_text = "sensitive-server-response"
+    with pytest.raises(AbortFlow, match="authentication_required") as raised:
+        await _run_local_setup([Unauthorized(response_text)], session)
+    assert raised.value.reason == "authentication_required"
+    assert response_text not in "".join(traceback.format_exception(raised.value))
+    assert session.finished is None
+
+
+async def test_native_flow_publishes_authentication_abort_without_internal_error(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The real flow driver receives a known abort rather than logging an unhandled error."""
+    session: Any = _FlowSession()
+    session.flow_id = "offline-plex-flow"
+    session.context.domain = "plex"
+    session.publish_abort = MagicMock()
+    session.close = MagicMock()
+    controller: Any = SimpleNamespace(_pop_flow=MagicMock())
+    flow: Any = SimpleNamespace(session=session)
+
+    async def rejected_local_setup(_session: Any) -> None:
+        await _run_local_setup([Unauthorized("sensitive-server-response")], session)
+
+    await SetupFlowMixin._run_flow(controller, flow, rejected_local_setup)
+    session.publish_abort.assert_called_once_with("authentication_required")
+    session.close.assert_called_once()
+    assert session.finished is None
+    assert "Unhandled error" not in caplog.text
+    assert "sensitive-server-response" not in caplog.text
+
+
+def test_authentication_abort_has_matching_authored_and_generated_message() -> None:
+    """The UI has a concrete translated explanation instead of an unknown reason slug."""
+    provider = Path(plex_setup_flow.__file__).parent
+    authored = json.loads((provider / "strings.json").read_text())
+    catalog = json.loads((provider.parents[1] / "translations/en.json").read_text())
+    message = authored["setup_flow"]["abort"]["authentication_required"]
+    assert "Plex authentication is required" in message
+    assert "Plex account (recommended)" in message
+    assert message == catalog["provider.plex.setup_flow.abort.authentication_required"]

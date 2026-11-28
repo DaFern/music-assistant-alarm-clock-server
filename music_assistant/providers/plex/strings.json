@@ -135,6 +135,7 @@
       "description": "Pick the Plex library to use and whether it holds music, audiobooks, or podcasts."
     },
     "abort": {
+      "authentication_required": "Plex authentication is required. This server does not allow unauthenticated local connections. Close this setup and choose 'Plex account (recommended)' to sign in.",
       "myplex_auth_failed": "Could not complete sign-in with your Plex account. Please try again.",
       "profile_reauthorization_required": "Could not verify the Plex Home profile. Sign in again and authorize that profile.",
       "profile_unavailable": "This source's Plex Home profile is no longer available to the account you signed in with. Its identity has not been changed."

@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING
 import requests
 from music_assistant_models.config_entries import ConfigEntry, ConfigValueOption
 from music_assistant_models.enums import ConfigEntryType
-from plexapi.exceptions import PlexApiException
+from plexapi.exceptions import PlexApiException, Unauthorized
 from plexapi.myplex import MyPlexPinLogin
 from requests import RequestException
 
@@ -100,7 +100,9 @@ async def run_setup(session: SetupSession) -> None:
         except requests.exceptions.ConnectionError:
             errors = {"base": "cannot_connect"}
             continue
-        except PlexApiException, RequestException:
+        except (PlexApiException, RequestException) as err:
+            if token == AUTH_TOKEN_UNAUTH and isinstance(err, Unauthorized):
+                raise AbortFlow("authentication_required") from None
             if identity.get(CONF_PROFILE_ID):
                 raise AbortFlow("profile_reauthorization_required") from None
             raise

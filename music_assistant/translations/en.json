@@ -1998,6 +1998,7 @@
   "provider.plex.errors.profile_unavailable": "Select an available Plex Home profile.",
   "provider.plex.errors.server_access_denied": "The selected Plex account or Home profile has no verified access to this Plex server. Check its server access, then sign in again.",
   "provider.plex.manifest.description": "Stream your personal music, podcasts, and radio via your Plex media server.",
+  "provider.plex.setup_flow.abort.authentication_required": "Plex authentication is required. This server does not allow unauthenticated local connections. Close this setup and choose 'Plex account (recommended)' to sign in.",
   "provider.plex.setup_flow.abort.myplex_auth_failed": "Could not complete sign-in with your Plex account. Please try again.",
   "provider.plex.setup_flow.abort.profile_reauthorization_required": "Could not verify the Plex Home profile. Sign in again and authorize that profile.",
   "provider.plex.setup_flow.abort.profile_unavailable": "This source's Plex Home profile is no longer available to the account you signed in with. Its identity has not been changed.",

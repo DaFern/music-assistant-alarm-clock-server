@@ -706,8 +706,14 @@ class PlayerQueuesController(QueueLoaderMixin, PlaybackTrackerMixin, StreamFeede
         - queue_id: queue_id of the playerqueue to handle the command.
         """
         self._check_player_permission(queue_id)
+        alarm_command = self._capture_alarm_external_command(queue_id)
         self.mass.streams.audio.briefings.cancel_queue(queue_id)
-        await self._handle_stop(queue_id)
+        alarm_command_succeeded = False
+        try:
+            await self._handle_stop(queue_id)
+            alarm_command_succeeded = True
+        finally:
+            self._confirm_alarm_external_command(alarm_command, alarm_command_succeeded)
 
     @api_command("player_queues/play", required_scope=Scope.QUEUES_CONTROL)
     async def play(self, queue_id: str) -> None:
@@ -729,6 +735,7 @@ class PlayerQueuesController(QueueLoaderMixin, PlaybackTrackerMixin, StreamFeede
         - queue_id: queue_id of the playerqueue to handle the command.
         """
         self._check_player_permission(queue_id)
+        alarm_command = self._capture_alarm_external_command(queue_id)
         self.mass.streams.audio.briefings.cancel_queue(queue_id)
         # cancel any pending play_index calls for this queue to prevent conflicts
         self.mass.cancel_timer(f"queue_play_index_{queue_id}")
@@ -740,7 +747,12 @@ class PlayerQueuesController(QueueLoaderMixin, PlaybackTrackerMixin, StreamFeede
             queue.resume_pos = int(queue.corrected_elapsed_time)
         # Use internal handler to avoid circular redirect
         # (cmd_pause redirects to queue.pause, which calls cmd_pause again)
-        await self.mass.players._handle_cmd_pause(queue_id)
+        alarm_command_succeeded = False
+        try:
+            await self.mass.players._handle_cmd_pause(queue_id)
+            alarm_command_succeeded = True
+        finally:
+            self._confirm_alarm_external_command(alarm_command, alarm_command_succeeded)
 
         async def _watch_pause(player: Player) -> None:
             count = 0
@@ -1047,7 +1059,7 @@ class PlayerQueuesController(QueueLoaderMixin, PlaybackTrackerMixin, StreamFeede
         ):
             reasons.append("Stop existing playback before testing")
         if not preserve_queue and self._queue_data[queue_id].items:
-            reasons.append("Use an empty development queue; existing queues are not replaced")
+            reasons.append("Use an empty Music Assistant queue; existing queues are not replaced")
         if (
             preserve_queue
             and player.state.playback_state != PlaybackState.IDLE
@@ -1056,8 +1068,10 @@ class PlayerQueuesController(QueueLoaderMixin, PlaybackTrackerMixin, StreamFeede
             reasons.append(
                 "Select the Music Assistant queue as the speaker source before using an alarm"
             )
-        if queue.repeat_mode != RepeatMode.OFF or queue.autoplay_enabled:
-            reasons.append("Turn off Repeat and Autoplay on the development queue")
+        if not preserve_queue and (queue.repeat_mode != RepeatMode.OFF or queue.autoplay_enabled):
+            reasons.append(
+                "Turn off Repeat and Autoplay on the Music Assistant queue for this experimental test"
+            )
         if queue.overlay_enabled:
             reasons.append("Turn off the ambient overlay before testing")
         return {
@@ -1102,7 +1116,9 @@ class PlayerQueuesController(QueueLoaderMixin, PlaybackTrackerMixin, StreamFeede
         if type(volume_level) is not int or not 1 <= volume_level <= 40:
             raise InvalidDataError("Test volume must be between 1 and 40 percent")
         if tts_engine not in {engine["uid"] for engine in capability["engines"]}:
-            raise InvalidDataError("Select this Home Assistant voice through its MA provider")
+            raise InvalidDataError(
+                "Select this Home Assistant voice through its Music Assistant provider"
+            )
         mixer = self.mass.streams.audio.briefings
         if mixer.has_run(queue_id, run_id):
             raise InvalidDataError("This briefing run was already attempted")
@@ -1119,7 +1135,7 @@ class PlayerQueuesController(QueueLoaderMixin, PlaybackTrackerMixin, StreamFeede
             await self.play_media(queue_id, track_uri, option=QueueOption.ADD)
             items = self._queue_data[queue_id].items
             if len(items) != 1 or items[0].uri != track_uri:
-                raise InvalidDataError("The development queue changed; test not started")
+                raise InvalidDataError("The Music Assistant queue changed; test not started")
             player = self.mass.players.get_player(queue_id)
             if player is None:
                 raise PlayerUnavailableError("Test player became unavailable")
@@ -1218,6 +1234,9 @@ class PlayerQueuesController(QueueLoaderMixin, PlaybackTrackerMixin, StreamFeede
     async def alarm_capabilities(self, queue_id: str) -> dict[str, Any]:
         """Versioned scheduled-alarm contract; legacy test APIs are not sufficient."""
         result = await self.briefing_test_capabilities(queue_id, preserve_queue=True)
+        queue_data = self._queue_data[queue_id]
+        queue = queue_data.queue
+        repeat_mode = getattr(queue.repeat_mode, "value", queue.repeat_mode)
         return {
             **result,
             "protocol": 2,
@@ -1228,12 +1247,20 @@ class PlayerQueuesController(QueueLoaderMixin, PlaybackTrackerMixin, StreamFeede
                 "volume_ramp",
                 "preserve_queue",
                 "restore_playback",
+                "queue_mode_lease",
+                "external_command_dismissal",
+                "stalled_playback_recovery",
             ],
+            "queue_modes": {
+                "repeat_mode": repeat_mode,
+                "autoplay_override": queue_data.autoplay_override,
+                "autoplay_enabled": queue.autoplay_enabled,
+            },
         }
 
     @api_command("player_queues/alarm_start", required_scope=Scope.QUEUES_CONTROL)
     @handle_play_action
-    async def alarm_start(
+    async def alarm_start(  # noqa: PLR0913, PLR0915
         self,
         queue_id: str,
         run_id: str,
@@ -1245,12 +1272,22 @@ class PlayerQueuesController(QueueLoaderMixin, PlaybackTrackerMixin, StreamFeede
         music_gain: float = 0.25,
         speech_delay: int = 0,
         volume_level: int = 20,
+        queue_modes: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Start a selected library song, optionally with one finite delayed briefing."""
         self._check_player_permission(queue_id)
         capability = await self.alarm_capabilities(queue_id)
         if not capability["ready"]:
             raise InvalidDataError("; ".join(capability["reasons"]))
+        if queue_modes is None:
+            queue_modes = capability["queue_modes"]
+        if (
+            not self._valid_alarm_queue_modes(queue_modes)
+            or queue_modes != capability["queue_modes"]
+        ):
+            raise InvalidDataError(
+                "The Music Assistant queue settings changed; check the alarm before trying again"
+            )
         if (
             not isinstance(track_uri, str)
             or not track_uri.startswith("library://track/")
@@ -1267,13 +1304,16 @@ class PlayerQueuesController(QueueLoaderMixin, PlaybackTrackerMixin, StreamFeede
         if not isinstance(message, str) or len(message) > 4096:
             raise InvalidDataError("Invalid alarm message")
         if message and tts_engine not in {engine["uid"] for engine in capability["engines"]}:
-            raise InvalidDataError("Select this Home Assistant voice through its MA provider")
+            raise InvalidDataError(
+                "Select this Home Assistant voice through its Music Assistant provider"
+            )
         mixer = self.mass.streams.audio.briefings
         if mixer.has_run(queue_id, run_id):
             raise InvalidDataError("This alarm start was already attempted")
         # Reserve before preparation/enqueue, including failures and lost responses.
         mixer.reserve_alarm_start(queue_id, run_id)
         prepared = None
+        dispatch_started = False
         if message:
             prepared = await prepare_briefing(
                 self.mass, run_id, message, tts_engine, language, voice, levels=levels
@@ -1307,10 +1347,19 @@ class PlayerQueuesController(QueueLoaderMixin, PlaybackTrackerMixin, StreamFeede
                 "music_gain": music_gain,
                 "volume_level": volume_level,
                 "original_volume": player.state.volume_level,
+                "queue_modes": dict(queue_modes),
                 "resume_item_id": prior.queue_item_id if resume and prior is not None else None,
                 "resume_position": max(0, int(queue.corrected_elapsed_time)) if resume else 0,
             }
-            mixer.alarm_segments[(queue_id, run_id)] = dict(owner)
+            key = (queue_id, run_id)
+            mixer.alarm_segments[key] = owner
+            # Keep the user's effective queue preferences normally; suspend them only
+            # while this guarded alarm segment owns playback.
+            if queue.repeat_mode != RepeatMode.OFF:
+                await self.set_repeat(queue_id, RepeatMode.OFF)
+            if queue.autoplay_enabled:
+                self.set_autoplay(queue_id, False)
+            dispatch_started = True
             self.update_items(queue_id, [*self._queue_data[queue_id].items, item])
             # Music-only starts also consume their id before dispatch. Failed or
             # uncertain starts must never be blindly submitted a second time.
@@ -1322,6 +1371,9 @@ class PlayerQueuesController(QueueLoaderMixin, PlaybackTrackerMixin, StreamFeede
             return {"protocol": 2, "status": "playing"}
         except BaseException:
             mixer.cancel(queue_id, run_id)
+            if not dispatch_started:
+                await self._restore_alarm_queue_modes(queue_id, queue_modes)
+                mixer.alarm_segments.pop((queue_id, run_id), None)
             raise
         finally:
             if prepared is not None:
@@ -1329,16 +1381,17 @@ class PlayerQueuesController(QueueLoaderMixin, PlaybackTrackerMixin, StreamFeede
 
     @api_command("player_queues/alarm_control", required_scope=Scope.QUEUES_CONTROL)
     @handle_play_action
-    async def alarm_control(
+    async def alarm_control(  # noqa: PLR0915
         self,
         queue_id: str,
         run_id: str,
         action: str,
         volume_level: int | None = None,
+        queue_modes: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Release one alarm segment, restoring only the music it interrupted."""
         self._check_player_permission(queue_id)
-        if action not in ("status", "snooze", "restart", "stop"):
+        if action not in ("status", "snooze", "restart", "recover", "stop", "restore_modes"):
             raise InvalidDataError("Unknown alarm action")
         if volume_level is not None:
             if action != "restart" or type(volume_level) is not int or not 1 <= volume_level <= 100:
@@ -1347,9 +1400,32 @@ class PlayerQueuesController(QueueLoaderMixin, PlaybackTrackerMixin, StreamFeede
         data = self._queue_data[queue_id]
         player = self.mass.players.get_player(queue_id)
         key = (queue_id, run_id)
+        if action == "restore_modes":
+            owner = mixer.owner(queue_id, run_id, data.session_id)
+            if owner is not None:
+                return {"protocol": 2, "owned": True, "restored_modes": False}
+            segment = mixer.alarm_segments.get(key)
+            saved_modes = segment.get("queue_modes") if segment else queue_modes
+            restored = await self._restore_alarm_queue_modes(queue_id, saved_modes)
+            return {"protocol": 2, "owned": False, "restored_modes": restored}
         if action in ("snooze", "stop") and key in mixer.alarm_releases:
             # A lost response must not stop the restored music or restore twice.
             return dict(mixer.alarm_releases[key])
+        segment = mixer.alarm_segments.get(key)
+        if (
+            action in ("status", "restart", "recover")
+            and segment
+            and segment.get("command_pending") is True
+        ):
+            return {"protocol": 2, "owned": False, "command_pending": True}
+        if (
+            action in ("status", "restart", "recover")
+            and segment
+            and segment.get("dismiss_requested") is True
+        ):
+            # Explicit queue Stop/Pause clears ownership before HA can poll.
+            # Retain intent for this exact run, without claiming control of new audio.
+            return {"protocol": 2, "owned": False, "dismiss_requested": True}
         if action in ("snooze", "stop"):
             mixer.reject_run(queue_id, run_id)
         owner = mixer.owner(queue_id, run_id, data.session_id)
@@ -1401,11 +1477,24 @@ class PlayerQueuesController(QueueLoaderMixin, PlaybackTrackerMixin, StreamFeede
                             None,
                         )
                     self.update_items(queue_id, items)
+                await self._restore_alarm_queue_modes(
+                    queue_id, segment.get("queue_modes", queue_modes)
+                )
                 mixer.alarm_segments.pop(key, None)
-                result = {"protocol": 2, "owned": False, "released": True}
+                result = {"protocol": 2, "owned": False, "released": True}  # type: dict[str, Any]
                 mixer.alarm_releases[key] = result
                 return dict(result)
+            if action in ("snooze", "stop") and queue_modes is not None:
+                restored = await self._restore_alarm_queue_modes(queue_id, queue_modes)
+                return {
+                    "protocol": 2,
+                    "owned": False,
+                    "released": True,
+                    "restored_modes": restored,
+                }
             return {"protocol": 2, "owned": False}
+        if action == "recover":
+            return await self._alarm_recover(queue_id, run_id, owner)
         if action == "restart":
             # Natural song loops only. Snooze wakes use a fresh alarm_start and
             # capture whatever is playing then, with a new one-shot speech ID.
@@ -1422,7 +1511,12 @@ class PlayerQueuesController(QueueLoaderMixin, PlaybackTrackerMixin, StreamFeede
             await self._play_index(queue_id, owner["item_id"], 0, False, briefing_owner=owner)
         elif action in ("snooze", "stop"):
             return await self._alarm_release(queue_id, run_id, owner)
-        return {"protocol": 2, "owned": True, "state": data.queue.state.value}
+        result = {"protocol": 2, "owned": True, "state": data.queue.state.value}
+        if self._alarm_stalled(queue_id, run_id):
+            result.update(
+                stalled=True, recovery_attempted=bool(segment and segment.get("recovery_attempted"))
+            )
+        return result
 
     async def _alarm_release(
         self,
@@ -1471,6 +1565,7 @@ class PlayerQueuesController(QueueLoaderMixin, PlaybackTrackerMixin, StreamFeede
             ):
                 await self._play_index(queue_id, prior_id, owner["resume_position"], False)
                 result.update(state="playing", restored=True)
+            await self._restore_alarm_queue_modes(queue_id, owner.get("queue_modes"))
         except BaseException:
             # Record uncertainty before returning/raising. Never retry a restore
             # dispatch after it may have reached the player.
@@ -2840,3 +2935,179 @@ class PlayerQueuesController(QueueLoaderMixin, PlaybackTrackerMixin, StreamFeede
                 self.signal_update(queue_id)
         finally:
             self._set_transitioning(queue_id, False)
+
+    def _valid_alarm_queue_modes(self, queue_modes: Any) -> bool:
+        """Validate the read-only queue preferences HA persisted before dispatch."""
+        if not isinstance(queue_modes, dict):
+            return False
+        repeat_modes = {getattr(mode, "value", mode) for mode in RepeatMode}
+        return (
+            queue_modes.get("repeat_mode") in repeat_modes
+            and (
+                queue_modes.get("autoplay_override") is None
+                or type(queue_modes.get("autoplay_override")) is bool
+            )
+            and type(queue_modes.get("autoplay_enabled")) is bool
+        )
+
+    async def _restore_alarm_queue_modes(self, queue_id: str, queue_modes: Any) -> bool:
+        """Restore only settings still at the temporary alarm overrides."""
+        if not self._valid_alarm_queue_modes(queue_modes):
+            return False
+        queue_data = self._queue_data.get(queue_id)
+        if queue_data is None:
+            return False
+        queue = queue_data.queue
+        restored = False
+        off_value = getattr(RepeatMode.OFF, "value", RepeatMode.OFF)
+        if (
+            queue_modes["repeat_mode"] != off_value
+            and getattr(queue.repeat_mode, "value", queue.repeat_mode) == off_value
+        ):
+            repeat_mode = next(
+                mode
+                for mode in RepeatMode
+                if getattr(mode, "value", mode) == queue_modes["repeat_mode"]
+            )
+            await self.set_repeat(queue_id, repeat_mode)
+            restored = True
+        if queue_modes["autoplay_enabled"] and not queue.autoplay_enabled:
+            queue_data.autoplay_override = queue_modes["autoplay_override"]
+            self._resolve_default_toggles(queue_data)
+            self.signal_update(queue_id)
+            restored = True
+        return restored
+
+    async def _alarm_recover(
+        self,
+        queue_id: str,
+        run_id: str,
+        owner: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Retry only verified stalled playback while holding the queue lock."""
+        mixer = self.mass.streams.audio.briefings
+        data = self._queue_data[queue_id]
+        segment = mixer.alarm_segments.get((queue_id, run_id))
+        player = self.mass.players.get_player(queue_id)
+        # This second, locked check must still see fresh zero-position reports.
+        stalled = self._alarm_stalled(queue_id, run_id)
+        attempted = bool(segment and segment.get("recovery_attempted"))
+        if not stalled or attempted:
+            return {
+                "protocol": 2,
+                "owned": True,
+                "state": data.queue.state.value,
+                "stalled": stalled,
+                "recovery_attempted": attempted,
+                "recovered": False,
+            }
+        assert segment is not None
+        assert player is not None
+        # Tombstone before any await, including an uncertain/failed dispatch.
+        segment["recovery_attempted"] = True
+        # Preserve manual volume changes even when the ramp is disabled.
+        actual = player.state.volume_level
+        if type(actual) is not int or not 0 <= actual <= 100:
+            raise InvalidDataError("Check the speaker volume before recovering its song")
+        if actual != owner["volume_level"]:
+            owner.update(volume_level=actual, ramp_suspended=True, original_volume=None)
+        mixer.cancel(queue_id, run_id)
+        await self._play_index(queue_id, owner["item_id"], 0, False, briefing_owner=owner)
+        segment.pop("zero_progress", None)
+        return {"protocol": 2, "owned": True, "state": data.queue.state.value, "recovered": True}
+
+    def _alarm_stalled(self, queue_id: str, run_id: str) -> bool:
+        """
+        Observe reported zeros, not the UI's extrapolated playback clock.
+
+        Require 30 continuous seconds in the same session and fresh repeated
+        reports. A single old zero from a sparse-reporting player is not a stall.
+        Call only after ownership checks while holding the queue lock.
+        """
+        mixer = self.mass.streams.audio.briefings
+        data = self._queue_data[queue_id]
+        segment = mixer.alarm_segments.get((queue_id, run_id))
+        player = self.mass.players.get_player(queue_id)
+        if segment is None:
+            return False
+        position = getattr(data.queue, "elapsed_time", None)  # type: Any
+        reported_at = getattr(data.queue, "elapsed_time_last_updated", None)  # type: Any
+        player_position = getattr(player.state, "elapsed_time", None) if player else None  # type: Any
+        if (
+            not data.session_id
+            or player is None
+            or not player.state.available
+            or data.queue.state != PlaybackState.PLAYING
+            or player.state.playback_state not in (PlaybackState.PLAYING, PlaybackState.IDLE)
+            or type(position) not in (int, float)
+            or not 0 <= position < 1
+            or type(player_position) not in (int, float)
+            or not 0 <= player_position < 1
+            or type(reported_at) not in (int, float)
+            or not 0 < reported_at < float("inf")
+        ):
+            segment.pop("zero_progress", None)
+            return False
+        now = mixer.clock()
+        watch = segment.get("zero_progress")
+        if (
+            watch is None
+            or watch["session_id"] != data.session_id
+            or reported_at < watch["reported_at"]
+        ):
+            watch = {
+                "session_id": data.session_id,
+                "since": now,
+                "reported_at": reported_at,
+                "last_report": now,
+                "repeated": False,
+            }
+            segment["zero_progress"] = watch
+        elif reported_at > watch["reported_at"]:
+            # A gap in observations is not evidence of continuous stalled playback.
+            if now - watch["last_report"] > 20:
+                watch["since"] = now
+                watch["repeated"] = False
+            else:
+                watch["repeated"] = True
+            watch.update(reported_at=reported_at, last_report=now)
+        return bool(
+            watch["repeated"] and now - watch["since"] >= 30 and now - watch["last_report"] <= 20
+        )
+
+    def _capture_alarm_external_command(self, queue_id: str) -> Any:
+        """Capture only a current owned segment before an explicit queue command."""
+        mixer = self.mass.streams.audio.briefings
+        data = self._queue_data.get(queue_id)
+        player = self.mass.players.get_player(queue_id)
+        if data is None or player is None:
+            return None
+        current = data.queue.current_item
+        if current is None:
+            return None
+        for key, segment in mixer.alarm_segments.items():
+            if key[0] != queue_id:
+                continue
+            owner = mixer.owner(queue_id, key[1], data.session_id)
+            if (
+                owner
+                and current.queue_item_id == owner["item_id"]
+                and player.state.active_source in (None, queue_id)
+                and not player.state.active_group
+                and not player.state.synced_to
+                and player.state.type != PlayerType.GROUP
+                and len(player.state.group_members or ()) <= 1
+            ):
+                segment["command_pending"] = True
+                return key, segment
+        return None
+
+    def _confirm_alarm_external_command(self, captured: Any, succeeded: bool) -> None:
+        """Called only after permission-checked Stop/Pause dispatch succeeds."""  # noqa: D401
+        if captured is None:
+            return
+        key, segment = captured
+        if self.mass.streams.audio.briefings.alarm_segments.get(key) is segment:
+            segment["command_pending"] = False  # type: ignore[index]
+            if succeeded:
+                segment["dismiss_requested"] = True  # type: ignore[index]

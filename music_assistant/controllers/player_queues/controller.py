@@ -3020,8 +3020,9 @@ class PlayerQueuesController(QueueLoaderMixin, PlaybackTrackerMixin, StreamFeede
         """
         Observe reported zeros, not the UI's extrapolated playback clock.
 
-        Require 30 continuous seconds in the same session and fresh repeated
-        reports. A single old zero from a sparse-reporting player is not a stall.
+        Require 30 continuous seconds in the same session and repeated player
+        position-report anchors. Queue refresh timestamps are locally derived;
+        neither they nor one old player zero prove fresh playback telemetry.
         Call only after ownership checks while holding the queue lock.
         """
         mixer = self.mass.streams.audio.briefings
@@ -3031,8 +3032,8 @@ class PlayerQueuesController(QueueLoaderMixin, PlaybackTrackerMixin, StreamFeede
         if segment is None:
             return False
         position = getattr(data.queue, "elapsed_time", None)  # type: Any
-        reported_at = getattr(data.queue, "elapsed_time_last_updated", None)  # type: Any
         player_position = getattr(player.state, "elapsed_time", None) if player else None  # type: Any
+        reported_at = getattr(player.state, "elapsed_time_last_updated", None) if player else None  # type: Any
         if (
             not data.session_id
             or player is None

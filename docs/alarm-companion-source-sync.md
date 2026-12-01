@@ -59,3 +59,15 @@ now-native companion code with those installers, avoid double-applying the
 Stop/Pause hooks, and pass the existing build/import/regression checks.
 
 No deployment, restart or physical playback test accompanies this source sync.
+# 1 December player-report freshness correction
+
+The watchdog is now synced to HA-Alarm-Clock `9afed6a`. It observes advancing
+player position-report timestamps rather than locally refreshed queue timestamps.
+Missing, stale or invalid player anchors do not authorize recovery; a provider
+without progress telemetry is not thereby proven audible. The native test
+fixtures now model explicit player reports, with regressions for queue-only
+refreshes and fresh player reports independent of queue timestamps.
+
+The app's `.4` wrapper uses the matching templates on the unchanged immutable
+base. This server-source sync does not promote a new base or alter unrelated
+Alexa/Plex code. The original sync evidence below remains historical.

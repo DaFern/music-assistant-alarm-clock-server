@@ -77,6 +77,7 @@ def alarm() -> Any:  # noqa: PLR0915
             group_members=[],
             playback_state=PlaybackState.PLAYING,
             elapsed_time=0,
+            elapsed_time_last_updated=1000.0,
             volume_level=30,
         ),
         extra_data={ATTR_ANNOUNCEMENT_IN_PROGRESS: True},
@@ -118,6 +119,7 @@ def alarm() -> Any:  # noqa: PLR0915
         host.mixer.bind_owner(QUEUE, host.data.session_id, briefing_owner)
         host.queue.elapsed_time = host.player.state.elapsed_time = 0
         host.queue.elapsed_time_last_updated += 1
+        host.player.state.elapsed_time_last_updated += 1
         host.player.state.volume_level = briefing_owner["volume_level"]
 
     async def stop(_queue: str) -> None:
@@ -170,6 +172,7 @@ async def zero_reports(host: Any, seconds: int = 30) -> dict[str, Any]:
     for _ in range(seconds // 2):
         host.now += 2
         host.queue.elapsed_time_last_updated += 2
+        host.player.state.elapsed_time_last_updated += 2
         status = await host.alarm_control(QUEUE, RUN, "status")
     assert isinstance(status, dict)
     return status
@@ -234,7 +237,11 @@ async def test_one_music_only_recovery_retains_queue_and_restoration(alarm: Any)
         ("queue", "elapsed_time", None),
         ("queue", "elapsed_time", True),
         ("queue", "elapsed_time", float("nan")),
-        ("queue", "elapsed_time_last_updated", float("inf")),
+        ("player", "elapsed_time_last_updated", float("inf")),
+        ("player", "elapsed_time_last_updated", None),
+        ("player", "elapsed_time_last_updated", False),
+        ("player", "elapsed_time_last_updated", 0),
+        ("player", "elapsed_time_last_updated", float("nan")),
         ("player", "elapsed_time", 1),
         ("player", "elapsed_time", None),
         ("player", "available", False),
@@ -263,9 +270,42 @@ async def test_stale_zero_is_not_a_stall_and_provider_jitter_is_tolerated(alarm:
     for _ in range(4):
         alarm.now += 10.2
         alarm.queue.elapsed_time_last_updated += 10.2
+        alarm.player.state.elapsed_time_last_updated += 10.2
         status = await alarm.alarm_control(QUEUE, RUN, "status")
     assert status["stalled"]
     alarm._play_index.assert_not_awaited()
+
+
+@pytest.mark.parametrize("state", [PlaybackState.PLAYING, PlaybackState.IDLE])
+async def test_queue_refresh_without_player_report_never_authorizes_recovery(
+    alarm: Any, state: PlaybackState
+) -> None:
+    """Local queue timestamps are not fresh playback reports from the player."""
+    alarm.player.state.playback_state = state
+    anchor = alarm.player.state.elapsed_time_last_updated
+    await zero_reports(alarm, 0)
+    for _ in range(45):
+        alarm.now += 2
+        alarm.queue.elapsed_time_last_updated += 2
+        assert "stalled" not in await alarm.alarm_control(QUEUE, RUN, "status")
+    result = await alarm.alarm_control(QUEUE, RUN, "recover")
+    assert not result["recovered"]
+    assert not result["recovery_attempted"]
+    assert alarm.player.state.elapsed_time_last_updated == anchor
+    alarm._play_index.assert_not_awaited()
+
+
+async def test_fresh_player_reports_without_queue_refresh_are_observed(alarm: Any) -> None:
+    """Advancing player anchors, not derived queue anchors, authorize recovery."""
+    anchor = alarm.queue.elapsed_time_last_updated
+    await zero_reports(alarm, 0)
+    for index in range(15):
+        alarm.now += 2
+        alarm.player.state.elapsed_time_last_updated += 2
+        status = await alarm.alarm_control(QUEUE, RUN, "status")
+        assert status.get("stalled", False) == (index == 14)
+    assert alarm.queue.elapsed_time_last_updated == anchor
+    assert (await alarm.alarm_control(QUEUE, RUN, "recover"))["recovered"]
 
 
 @pytest.mark.parametrize(

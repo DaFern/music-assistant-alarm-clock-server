@@ -44,6 +44,7 @@ jobs:
     steps:
       # The dispatch ref picks the release tooling (github.workflow_sha), so keep it on dev.
       - name: Require dispatch from dev
+        if: github.event_name == 'workflow_dispatch'
         env:
           DISPATCH_REF: ${{ github.ref }}
         run: |

@@ -47,6 +47,7 @@ from music_assistant.controllers.player_queues.autoplay import (
     AUTOPLAY_SERIES_MEDIA_TYPES,
     AutoplayMode,
 )
+from music_assistant.controllers.player_queues.autoplay_filters import SourceFilters
 from music_assistant.controllers.player_queues.base import _PlayerQueuesBase
 from music_assistant.controllers.player_queues.constants import (
     CONF_DEFAULT_ENQUEUE_OPTION_LIVE_SOURCES,
@@ -662,6 +663,9 @@ class QueueLoaderMixin(_PlayerQueuesBase):
         if not queue_data.enqueued_media_items:
             # the music refill needs what the user enqueued as its seed
             return
+        owner_id = queue_data.userid
+        owner = get_current_user()
+        policy = self._autoplay.source_filters(owner.username) if owner else SourceFilters()
         mode = self._autoplay.resolve_mode(queue_id)
         self.logger.debug(
             "Filling autoplay tracks (mode: %s) for queue %s", mode.value, queue.display_name
@@ -689,8 +693,12 @@ class QueueLoaderMixin(_PlayerQueuesBase):
                     tracks = await self._get_similar_tracks(
                         queue_id, seed_items=queue_data.enqueued_media_items
                     )
-                if not tracks:
-                    tracks = await self._autoplay.get_library_tracks(queue, existing_tracks)
+            if policy.excluded or policy.seasonal:
+                tracks = await self._autoplay.normal_source_tracks(tracks, policy)
+            if not tracks and mode == AutoplayMode.AUTO:
+                tracks = await self._autoplay.get_library_tracks(queue, existing_tracks)
+                if policy.excluded or policy.seasonal:
+                    tracks = await self._autoplay.normal_source_tracks(tracks, policy)
         except MusicAssistantError as err:
             self.logger.warning(
                 "Autoplay failed to fetch tracks for queue %s: %s", queue.display_name, err
@@ -703,11 +711,18 @@ class QueueLoaderMixin(_PlayerQueuesBase):
         tracks = gate_tracks(
             [track for track in tracks if isinstance(track, Track)], snapshot, windows
         )
-        queue_items = [build_queue_item(queue_id, x) for x in tracks if x.available]
+        tracks = [track for track in tracks if track.available]
+        if len(tracks) >= policy.interval - 1 and policy.seasonal_now and policy.seasonal:
+            with suppress(MusicAssistantError):
+                seasonal = await self._autoplay.seasonal_source_tracks(
+                    policy, existing_tracks | set(tracks)
+                )
+                tracks = policy.blend(tracks, gate_tracks(seasonal, snapshot, windows))
+        queue_items = [build_queue_item(queue_id, track) for track in tracks]
         if not queue_items:
             self.logger.info("Autoplay found no new tracks to add for queue %s", queue.display_name)
             return
-        if self._queue_data.get(queue_id) is not queue_data:
+        if self._queue_data.get(queue_id) is not queue_data or queue_data.userid != owner_id:
             # the queue was removed or re-registered while tracks were fetched
             return
         await self.load(

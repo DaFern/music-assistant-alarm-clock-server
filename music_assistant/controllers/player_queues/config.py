@@ -38,6 +38,17 @@ from music_assistant.controllers.player_queues.autoplay import (
     AUTOPLAY_MODE_DEFAULT_VALUE,
     AutoplayMode,
 )
+from music_assistant.controllers.player_queues.autoplay_filters import (
+    CONF_AUTOPLAY_EXCLUDED_SOURCES,
+    CONF_AUTOPLAY_FILTERS_ENABLED,
+    CONF_AUTOPLAY_FILTER_USERS,
+    CONF_AUTOPLAY_SEASONAL_SOURCES,
+    CONF_AUTOPLAY_SEASON_END,
+    CONF_AUTOPLAY_SEASON_INTERVAL,
+    CONF_AUTOPLAY_SEASON_START,
+    CONF_AUTOPLAY_SEASON_TIMEZONE,
+    DEFAULT_SEASON_INTERVAL,
+)
 from music_assistant.controllers.player_queues.constants import (
     CLICK_ACTION_BROWSE,
     CLICK_ACTION_DEFAULT_VALUE,
@@ -122,6 +133,7 @@ def core_config_entries(mass: MusicAssistant) -> tuple[ConfigEntry, ...]:
         *_click_action_entries(),
         *_smart_shuffle_entries(per_queue=False),
         *_autoplay_entries(mass, None, per_queue=False),
+        *_autoplay_source_filter_entries(),
         *_crossfade_entries(mass, per_queue=False),
         _volume_normalization_entry(per_queue=False),
     )
@@ -402,6 +414,33 @@ def _autoplay_entries(
         ),
     ]
     return entries
+
+
+def _autoplay_source_filter_entries() -> list[ConfigEntry]:
+    """Opt-in source rules for named queue owners."""
+    return [
+        ConfigEntry(
+            key=CONF_AUTOPLAY_FILTERS_ENABLED, type=ConfigEntryType.BOOLEAN,
+            default_value=False, category=CATEGORY_AUTOPLAY,
+        ),
+        *[
+            ConfigEntry(
+                key=key, type=ConfigEntryType.STRING, default_value=default,
+                required=False, depends_on=CONF_AUTOPLAY_FILTERS_ENABLED,
+                category=CATEGORY_AUTOPLAY,
+            )
+            for key, default in (
+                (CONF_AUTOPLAY_FILTER_USERS, ""), (CONF_AUTOPLAY_EXCLUDED_SOURCES, ""),
+                (CONF_AUTOPLAY_SEASONAL_SOURCES, ""), (CONF_AUTOPLAY_SEASON_START, ""),
+                (CONF_AUTOPLAY_SEASON_END, ""), (CONF_AUTOPLAY_SEASON_TIMEZONE, "UTC"),
+            )
+        ],
+        ConfigEntry(
+            key=CONF_AUTOPLAY_SEASON_INTERVAL, type=ConfigEntryType.INTEGER,
+            default_value=DEFAULT_SEASON_INTERVAL, range=(2, 25),
+            depends_on=CONF_AUTOPLAY_FILTERS_ENABLED, category=CATEGORY_AUTOPLAY,
+        ),
+    ]
 
 
 def _crossfade_entries(mass: MusicAssistant, *, per_queue: bool) -> list[ConfigEntry]:

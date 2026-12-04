@@ -32,6 +32,38 @@
       "label": "Autoplay playlist",
       "description": "The playlist Autoplay pulls tracks from to keep the music going."
     },
+    "autoplay_filters_enabled": {
+      "label": "Enable Autoplay source filters",
+      "description": "Apply these rules only to music automatically added for selected users. Direct playback is unaffected."
+    },
+    "autoplay_filter_users": {
+      "label": "Filter Autoplay for usernames",
+      "description": "Comma-separated Music Assistant usernames, not display names. Leaving this blank applies no filters."
+    },
+    "autoplay_excluded_sources": {
+      "label": "Sources excluded from Autoplay",
+      "description": "Comma-separated source instance IDs or unique names from Settings → Music sources. Exclusions take precedence over seasonal rules."
+    },
+    "autoplay_seasonal_sources": {
+      "label": "Seasonal Autoplay sources",
+      "description": "Comma-separated source instance IDs or unique names. The entire source is used; no playlist is needed."
+    },
+    "autoplay_season_start": {
+      "label": "Season first day",
+      "description": "Annually repeating first day, inclusive (MM-DD)."
+    },
+    "autoplay_season_end": {
+      "label": "Season last day",
+      "description": "Annually repeating last day, inclusive (MM-DD). Use an earlier date for a season spanning New Year."
+    },
+    "autoplay_season_timezone": {
+      "label": "Season timezone",
+      "description": "Timezone used for date boundaries, for example Europe/London."
+    },
+    "autoplay_season_interval": {
+      "label": "One seasonal track every N tracks",
+      "description": "Seasonal tracks are mixed in only when enough regular tracks are available."
+    },
     "crossfade_enabled": {
       "label": "Enable crossfade by default",
       "description": "Each queue's player controls can still turn it on or off individually."

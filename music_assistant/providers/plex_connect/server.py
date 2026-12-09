@@ -55,15 +55,31 @@ class PlayerRemoteInstance:
         self.port = port
         self.device_class = device_class
         self.remote_control = remote_control
+        self._lifecycle_lock = asyncio.Lock()
 
         self.client_id = compute_client_id(plex_provider.instance_id, ma_player_id)
 
-        if self.remote_control:
-            self.server: PlexRemoteControlServer | None = None
-            self.gdm: PlexGDMAdvertiser | None = None
+        self.server: PlexRemoteControlServer | None = None
+        self.gdm: PlexGDMAdvertiser | None = None
 
     async def start(self) -> None:
         """Start this player's remote control."""
+        async with self._lifecycle_lock:
+            if self.server is not None:
+                return
+            try:
+                await self._start_remote_control()
+            except BaseException:
+                await self._stop_remote_control()
+                raise
+
+    async def stop(self) -> None:
+        """Stop this player's remote control."""
+        async with self._lifecycle_lock:
+            await self._stop_remote_control()
+
+    async def _start_remote_control(self) -> None:
+        """Start the listener and advertiser under the lifecycle lock."""
         if self.remote_control:
             LOGGER.info(
                 f"Created PlexServer for '{self.player_name}' with client ID: {self.client_id}"
@@ -96,14 +112,17 @@ class PlayerRemoteInstance:
 
             LOGGER.info(f"Player '{self.player_name}' is now discoverable on port {self.port}")
 
-    async def stop(self) -> None:
-        """Stop this player's remote control."""
+    async def _stop_remote_control(self) -> None:
+        """Release the advertiser and listener under the lifecycle lock."""
         if self.remote_control:
-            if self.gdm:
-                await self.gdm.stop()
-
-            if self.server:
-                await self.server.stop()
+            gdm, self.gdm = self.gdm, None
+            server, self.server = self.server, None
+            try:
+                if gdm:
+                    await gdm.stop()
+            finally:
+                if server:
+                    await server.stop()
 
             LOGGER.info(f"Stopped remote control for player '{self.player_name}'")
 
@@ -136,6 +155,7 @@ class PlexRemoteControlServer(QueueCommandsMixin, PlaybackMixin, QueueSyncMixin,
         self.subscriptions: dict[str, dict[str, object]] = {}
         self.runner: web.AppRunner | None = None
         self.http_site: web.TCPSite | None = None
+        self._lifecycle_lock = asyncio.Lock()
 
         # Play queue tracking (Plex-specific state that doesn't exist in MA)
         self.play_queue_id: str | None = None
@@ -200,48 +220,19 @@ class PlexRemoteControlServer(QueueCommandsMixin, PlaybackMixin, QueueSyncMixin,
 
     async def start(self) -> None:
         """Start HTTP server and subscribe to MA events."""
-        self.runner = web.AppRunner(self.app)
-        await self.runner.setup()
-
-        self.http_site = web.TCPSite(self.runner, "0.0.0.0", self.port)
-        await self.http_site.start()
-        LOGGER.info(f"Plex remote control server started on HTTP port {self.port}")
-
-        if self._ma_player_id:
-            self._unsub_callbacks.append(
-                self.provider.mass.subscribe(
-                    self._handle_state_event,
-                    (
-                        EventType.PLAYER_UPDATED,
-                        EventType.QUEUE_UPDATED,
-                        EventType.QUEUE_TIME_UPDATED,
-                    ),
-                    id_filter=self._ma_player_id,
-                )
-            )
-            self._unsub_callbacks.append(
-                self.provider.mass.subscribe(
-                    self._handle_queue_items_updated,
-                    EventType.QUEUE_ITEMS_UPDATED,
-                    id_filter=self._ma_player_id,
-                )
-            )
-
-            # Mirror an already-active MA queue to Plex (runs in the background so it
-            # never blocks startup on Plex network calls).
-            self.provider.mass.create_task(self._sync_initial_queue_to_plex())
+        async with self._lifecycle_lock:
+            if self.runner is not None:
+                return
+            try:
+                await self._start_http_server()
+            except BaseException:
+                await self._cleanup_http_server()
+                raise
 
     async def stop(self) -> None:
         """Stop the HTTP server and unsubscribe from events."""
-        for unsub in self._unsub_callbacks:
-            unsub()
-        self._unsub_callbacks.clear()
-
-        if self.http_site:
-            await self.http_site.stop()
-        if self.runner:
-            await self.runner.cleanup()
-        LOGGER.info("Plex remote control server stopped")
+        async with self._lifecycle_lock:
+            await self._cleanup_http_server()
 
     async def handle_root(self, request: web.Request) -> web.Response:
         """Handle root endpoint - return basic player info."""
@@ -360,3 +351,49 @@ class PlexRemoteControlServer(QueueCommandsMixin, PlaybackMixin, QueueSyncMixin,
         return web.Response(
             text=xml, content_type="text/xml", headers={"Access-Control-Allow-Origin": "*"}
         )
+
+    async def _start_http_server(self) -> None:
+        """Start the HTTP listener under the lifecycle lock."""
+        self.runner = web.AppRunner(self.app)
+        await self.runner.setup()
+
+        self.http_site = web.TCPSite(self.runner, "0.0.0.0", self.port)
+        await self.http_site.start()
+        LOGGER.info(f"Plex remote control server started on HTTP port {self.port}")
+
+        if self._ma_player_id:
+            self._unsub_callbacks.append(
+                self.provider.mass.subscribe(
+                    self._handle_state_event,
+                    (
+                        EventType.PLAYER_UPDATED,
+                        EventType.QUEUE_UPDATED,
+                        EventType.QUEUE_TIME_UPDATED,
+                    ),
+                    id_filter=self._ma_player_id,
+                )
+            )
+            self._unsub_callbacks.append(
+                self.provider.mass.subscribe(
+                    self._handle_queue_items_updated,
+                    EventType.QUEUE_ITEMS_UPDATED,
+                    id_filter=self._ma_player_id,
+                )
+            )
+
+            # Mirror an already-active MA queue to Plex (runs in the background so it
+            # never blocks startup on Plex network calls).
+            self.provider.mass.create_task(self._sync_initial_queue_to_plex())
+
+    async def _cleanup_http_server(self) -> None:
+        """Release registered sites once, including partially initialized listeners."""
+        callbacks, self._unsub_callbacks = self._unsub_callbacks, []
+        runner, self.runner = self.runner, None
+        self.http_site = None
+        try:
+            for unsub in callbacks:
+                unsub()
+        finally:
+            if runner:
+                await runner.cleanup()
+        LOGGER.info("Plex remote control server stopped")

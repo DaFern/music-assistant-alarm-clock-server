@@ -238,6 +238,7 @@ class MusicAssistant:
         self._provider_manifests: dict[str, ProviderManifest] = {}
         self._provider_icons: dict[str, dict[ProviderIconVariant, tuple[str, bytes]]] = {}
         self._providers: dict[str, ProviderInstanceType] = {}
+        self._provider_load_locks: dict[str, asyncio.Lock] = {}
         self._tracked_tasks: dict[str, asyncio.Task[Any]] = {}
         self._tracked_timers: dict[str, asyncio.TimerHandle] = {}
         self._provider_ready_events: dict[str, asyncio.Event] = {}
@@ -1315,6 +1316,14 @@ class MusicAssistant:
 
     async def _load_provider(self, conf: ProviderConfig) -> None:
         """Load (or reload) a provider."""
+        # Several sources can concurrently request a reload of the same dependent.
+        # Hold this instance's lock through unload, initialization and registration.
+        lock = self._provider_load_locks.setdefault(conf.instance_id, asyncio.Lock())
+        async with lock:
+            await self._load_provider_locked(conf)
+
+    async def _load_provider_locked(self, conf: ProviderConfig) -> None:
+        """Load a provider while holding its instance load lock."""
         # if provider is already loaded, stop and unload it first
         await self.unload_provider(conf.instance_id)
         LOGGER.debug("Loading provider %s", conf.name or conf.domain)

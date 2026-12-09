@@ -64,6 +64,9 @@ PIN_CHECK_INTERVAL = 2.5
 PORT_RANGE_START = 32500
 PORT_RANGE_ATTEMPTS = 100
 
+# Keep the saved-port probe and actual bind together across plugin instances.
+_LISTENER_START_LOCK = asyncio.Lock()
+
 # No special features needed for this plugin
 SUPPORTED_FEATURES: set[ProviderFeature] = set()
 
@@ -104,6 +107,7 @@ class PlexConnectProvider(PluginProvider):
         self._plextv_register_task: asyncio.Task[None] | None = None
         self._stop_called: bool = False
         self._on_unload_callbacks: list[Callable[..., None]] = []
+        self._instance_lock = asyncio.Lock()
 
     async def get_config_entries(self) -> tuple[ConfigEntry, ...]:
         """Return Config entries to configure this provider."""
@@ -181,14 +185,10 @@ class PlexConnectProvider(PluginProvider):
         :param is_removed: Whether the provider is being removed.
         """
         self._stop_called = True
-
-        # Cancel any in-flight plex.tv registration so it cannot publish a stale URI
-        # after this instance is reloaded or removed
-        if self._plextv_register_task and not self._plextv_register_task.done():
-            self._plextv_register_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await self._plextv_register_task
-        self._plextv_register_task = None
+        for callback in self._on_unload_callbacks:
+            callback()
+        self._on_unload_callbacks.clear()
+        await self._teardown_player_instance()
 
         if is_removed:
             try:
@@ -198,16 +198,6 @@ class PlexConnectProvider(PluginProvider):
                 self.logger.warning(
                     "Timed out removing this player from plex.tv during provider removal"
                 )
-
-        # Stop player instance
-        if self._player_instance:
-            await self._player_instance.stop()
-            self._player_instance = None
-
-        # Unsubscribe from events
-        for callback in self._on_unload_callbacks:
-            callback()
-        self._on_unload_callbacks.clear()
 
     def _option_entries(self) -> tuple[ConfigEntry, ...]:
         """Return the editable option entries for this instance."""
@@ -392,6 +382,8 @@ class PlexConnectProvider(PluginProvider):
 
     async def _register_on_plextv(self) -> None:
         """Verify the plex.tv registration and (re)publish this player's connection URI."""
+        if self._is_stopping():
+            return
         token = self._plextv_token()
         if not token:
             self.logger.debug(
@@ -405,6 +397,8 @@ class PlexConnectProvider(PluginProvider):
         try:
             client = self._plextv_client()
             device_id = await client.get_device_id(token)
+            if self._is_stopping():
+                return
             if not device_id:
                 self.logger.warning(
                     "This player is missing from the plex.tv device registry - "
@@ -414,6 +408,8 @@ class PlexConnectProvider(PluginProvider):
             self._plextv_device_id = device_id
             uri = f"http://{format_ip_for_url(self.mass.streams.publish_ip)}:{self._allocated_port}"
             await client.publish_connection(token, device_id, uri)
+            if self._is_stopping():
+                return
             self.logger.info("Published plex.tv connection %s for Plexamp mobile discovery", uri)
         except PlexTvAuthError:
             self.logger.warning(
@@ -480,6 +476,16 @@ class PlexConnectProvider(PluginProvider):
 
     async def _setup_player_instance(self) -> None:
         """Set up the Plex remote control instance for the player."""
+        async with self._instance_lock:
+            if self._is_stopping():
+                return
+            async with _LISTENER_START_LOCK:
+                await self._start_player_instance()
+
+    async def _start_player_instance(self) -> None:
+        """Start the player while holding the instance and listener-start locks."""
+        if self._is_stopping():
+            return
         # Don't create duplicate instances
         if self._player_instance:
             self.logger.debug("Player instance already exists, skipping setup")
@@ -495,14 +501,15 @@ class PlexConnectProvider(PluginProvider):
             return
 
         # Resolve the long-term port for this instance (persisted across restarts)
-        if not self._allocated_port:
-            self._allocated_port = await self._resolve_port()
+        self._allocated_port = await self._resolve_port()
+        if self._is_stopping():
+            return
 
         # Use custom name if provided, otherwise use player's display name
         player_name = self.custom_player_name or player.display_name
 
         # Create remote control instance
-        self._player_instance = PlayerRemoteInstance(
+        instance = PlayerRemoteInstance(
             plex_provider=self._plex_provider,
             ma_player_id=self.mass_player_id,
             player_name=player_name,
@@ -512,14 +519,22 @@ class PlexConnectProvider(PluginProvider):
         )
 
         try:
-            await self._player_instance.start()
+            await instance.start()
+            if self._is_stopping():
+                await instance.stop()
+                return
+            self._player_instance = instance
             self.logger.info(
                 f"Plex Connect ready: '{player_name}' is now available in Plex apps "
                 f"on port {self._allocated_port}"
             )
-        except Exception:
+        except BaseException as err:
+            await instance.stop()
+            if isinstance(err, asyncio.CancelledError):
+                raise
+            if not isinstance(err, Exception):
+                raise
             self.logger.exception("Failed to start Plex remote control")
-            self._player_instance = None
             return
 
         # (Re)publish the plex.tv registration in the background (never blocks startup)
@@ -527,9 +542,16 @@ class PlexConnectProvider(PluginProvider):
 
     async def _teardown_player_instance(self) -> None:
         """Tear down the Plex remote control instance."""
-        if self._player_instance:
-            await self._player_instance.stop()
+        async with self._instance_lock:
+            if self._plextv_register_task and not self._plextv_register_task.done():
+                self._plextv_register_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await self._plextv_register_task
+            self._plextv_register_task = None
+            instance = self._player_instance
             self._player_instance = None
+            if instance:
+                await instance.stop()
 
     def _on_mass_player_event(self, event: MassEvent) -> None:
         """
@@ -537,7 +559,7 @@ class PlexConnectProvider(PluginProvider):
 
         :param event: The event that occurred.
         """
-        if event.object_id != self.mass_player_id:
+        if self._is_stopping() or event.object_id != self.mass_player_id:
             return
 
         if event.event == EventType.PLAYER_REMOVED:
@@ -550,3 +572,7 @@ class PlexConnectProvider(PluginProvider):
             if not self._player_instance:
                 self.logger.info(f"Player {self.mass_player_id} added, starting Plex Connect")
                 self.mass.create_task(self._setup_player_instance())
+
+    def _is_stopping(self) -> bool:
+        """Return whether shutdown has been requested, including across await points."""
+        return self._stop_called or self.unloading

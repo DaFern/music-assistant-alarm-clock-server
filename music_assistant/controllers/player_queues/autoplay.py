@@ -21,10 +21,22 @@ from music_assistant_models.errors import MusicAssistantError
 from music_assistant_models.media_items import Playlist, Track
 
 from music_assistant.constants import CONF_PLAYER_QUEUES, CONF_VALUE_GLOBAL
+from music_assistant.controllers.player_queues.autoplay_filters import (
+    CONF_AUTOPLAY_EXCLUDED_SOURCES,
+    CONF_AUTOPLAY_FILTER_USERS,
+    CONF_AUTOPLAY_FILTERS_ENABLED,
+    CONF_AUTOPLAY_SEASON_END,
+    CONF_AUTOPLAY_SEASON_INTERVAL,
+    CONF_AUTOPLAY_SEASON_START,
+    CONF_AUTOPLAY_SEASON_TIMEZONE,
+    CONF_AUTOPLAY_SEASONAL_SOURCES,
+    SourceFilters,
+)
 from music_assistant.controllers.player_queues.constants import (
     CONF_AUTOPLAY_MODE,
     CONF_AUTOPLAY_PLAYLIST,
 )
+from music_assistant.helpers.datetime import utc
 
 if TYPE_CHECKING:
     from music_assistant_models.config_entries import ConfigValueType
@@ -90,6 +102,80 @@ class Autoplay:
             return AutoplayMode(str(raw))
         except ValueError:
             return AutoplayMode.AUTO
+
+    def source_filters(self, username: str | None) -> SourceFilters:
+        """Read settings for the owner of the refilling queue."""
+        if not username:
+            return SourceFilters()
+        get = self.mass.config.get_raw_core_config_value
+        if get(CONF_PLAYER_QUEUES, CONF_AUTOPLAY_FILTERS_ENABLED) is not True:
+            return SourceFilters()
+        keys = (
+            CONF_AUTOPLAY_FILTERS_ENABLED,
+            CONF_AUTOPLAY_FILTER_USERS,
+            CONF_AUTOPLAY_EXCLUDED_SOURCES,
+            CONF_AUTOPLAY_SEASONAL_SOURCES,
+            CONF_AUTOPLAY_SEASON_START,
+            CONF_AUTOPLAY_SEASON_END,
+            CONF_AUTOPLAY_SEASON_TIMEZONE,
+            CONF_AUTOPLAY_SEASON_INTERVAL,
+        )
+        values = {key: get(CONF_PLAYER_QUEUES, key) for key in keys}
+        if not values[CONF_AUTOPLAY_SEASON_TIMEZONE]:
+            values[CONF_AUTOPLAY_SEASON_TIMEZONE] = "UTC"
+        sources = {source.instance_id: source.name for source in self.mass.music.providers}
+        return SourceFilters.from_settings(values, username, sources, utc())
+
+    async def normal_source_tracks(self, tracks: list[Track], policy: SourceFilters) -> list[Track]:
+        """Filter regular candidates, including similar tracks returned outside the database."""
+        if not (policy.excluded or policy.seasonal):
+            return tracks
+        result = []
+        for track in tracks:
+            if isinstance(track, Track):
+                instances = {mapping.provider_instance for mapping in track.provider_mappings}
+                instances.add(track.provider)
+                if policy.kind(instances) != "normal":
+                    continue
+                if track.provider != "library":
+                    if item := await self.mass.music.tracks.get_library_item_by_prov_mappings(
+                        track.provider_mappings
+                    ):
+                        instances.update(
+                            mapping.provider_instance for mapping in item.provider_mappings
+                        )
+                if policy.kind(instances) == "normal":
+                    result.append(track)
+        return result
+
+    async def seasonal_source_tracks(
+        self, policy: SourceFilters, excluded: set[Track]
+    ) -> list[Track]:
+        """Sample whole allowed sources; no playlist maintenance is needed."""
+        if not (policy.seasonal_now and policy.seasonal):
+            return []
+        sources = [
+            source.instance_id
+            for source in self.mass.music.providers
+            if source.instance_id.casefold() in policy.seasonal
+        ]
+        if not sources:
+            return []
+        tracks = await self.mass.music.tracks.library_items(
+            provider=sources,
+            order_by="random_play_count",
+            limit=AUTOPLAY_BATCH_SIZE,
+            summary=False,
+        )
+        return self._dedupe(
+            [
+                track
+                for track in tracks
+                if policy.kind(mapping.provider_instance for mapping in track.provider_mappings)
+                == "seasonal"
+            ],
+            excluded,
+        )
 
     async def get_library_tracks(self, queue: PlayerQueue, exclude: set[Track]) -> list[Track]:
         """

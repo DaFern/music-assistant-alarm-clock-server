@@ -1039,7 +1039,7 @@ class MusicProvider(Provider):
         else:
             state.incomplete_media_types.add(media_type)
 
-    async def _run_library_sync(self, media_type: MediaType) -> None:  # noqa: PLR0915
+    async def _run_library_sync(self, media_type: MediaType) -> None:
         """Sync the given media type into the library and process its deletions."""
         # this reference implementation may be overridden
         # with a provider specific approach if needed
@@ -1070,7 +1070,6 @@ class MusicProvider(Provider):
         update_current_task_progress_text("Checking library deletions")
         controller = self.mass.music.get_controller(media_type)
         await self._keep_skipped_items(media_type, cur_db_ids)
-        prev_library_items: list[int] | None
         if media_type in sync_state.incomplete_media_types:
             # a skipped item is missing from cur_db_ids just like a deleted one, but it is
             # still in the provider's library, so deleting it would throw away valid content
@@ -1088,10 +1087,12 @@ class MusicProvider(Provider):
             ):
                 cur_db_ids.update(prev_library_items)
         elif self.library_sync_deletions_enabled():
-            if prev_library_items := await self.mass.cache.get(
-                key=media_type.value,
-                provider=self.instance_id,
-                category=CACHE_CATEGORY_PREV_LIBRARY_IDS,
+            if not self.has_authoritative_library_snapshot(media_type) and (
+                prev_library_items := await self.mass.cache.get(
+                    key=media_type.value,
+                    provider=self.instance_id,
+                    category=CACHE_CATEGORY_PREV_LIBRARY_IDS,
+                )
             ):
                 for db_id in prev_library_items:
                     if db_id not in cur_db_ids:
@@ -1240,19 +1241,20 @@ class MusicProvider(Provider):
         # replacing a file makes providers like plex hand out a new id, and the library item
         # then keeps the mapping to the deleted item next to the new one, still marked
         # available, so playback fails whenever that one is picked
+        authoritative_snapshot = self.has_authoritative_library_snapshot(media_type)
         stale_mappings: list[tuple[int, str]] = []
         kept_db_ids: set[int] = set()
         async for row in self.mass.music.database.iter_items(
             DB_TABLE_PROVIDER_MAPPINGS,
             {"media_type": media_type.value, "provider_instance": self.instance_id},
         ):
-            if row["item_id"] not in cur_db_ids:
+            if not authoritative_snapshot and row["item_id"] not in cur_db_ids:
                 continue
             if row["provider_item_id"] in seen_item_ids:
                 kept_db_ids.add(row["item_id"])
             else:
                 stale_mappings.append((row["item_id"], row["provider_item_id"]))
-        if orphaned_db_ids := {db_id for db_id, _ in stale_mappings} - kept_db_ids:
+        if orphaned_db_ids := ({db_id for db_id, _ in stale_mappings} & cur_db_ids) - kept_db_ids:
             # this sync just matched each of these items to an item the provider listed, so
             # losing every mapping means the id's do not compare, not that the items are gone
             self.logger.warning(
@@ -1951,6 +1953,15 @@ class MusicProvider(Provider):
                 f"Library sync is not supported for {media_type} on {self.instance_id}"
             )
         return TaskSchedule.hourly(every=12)
+
+    def has_authoritative_library_snapshot(self, media_type: MediaType) -> bool:
+        """
+        Return whether a completed sync lists the entire account-visible source catalogue.
+
+        Opt in only if the provider lists all accessible items for this media type,
+        aborts on incomplete pagination, and reports individual items it could not parse.
+        """
+        return False
 
     def library_sync_deletions_enabled(self) -> bool:
         """Return if Library sync deletions is enabled for this provider."""

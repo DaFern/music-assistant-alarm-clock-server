@@ -527,6 +527,10 @@ class PlexProvider(RecommendationPayloadMixin, MusicProvider):
                     yield parsed
             offset += page_size
 
+    def has_authoritative_library_snapshot(self, media_type: MediaType) -> bool:
+        """Return whether sync enumerates the full catalogue for this account and library."""
+        return media_type in (MediaType.ALBUM, MediaType.TRACK, MediaType.AUDIOBOOK)
+
     async def get_library_audiobooks(self) -> AsyncGenerator[Audiobook]:
         """Retrieve all library audiobooks from the configured Plex audiobook section."""
         if self._get_library_type() != LIBRARY_TYPE_AUDIOBOOKS:

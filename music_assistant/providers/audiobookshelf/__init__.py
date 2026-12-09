@@ -842,6 +842,10 @@ for more details.
             episode_cnt += 1
         raise MediaNotFoundError("Episode not found")
 
+    def has_authoritative_library_snapshot(self, media_type: MediaType) -> bool:
+        """Return whether sync enumerates the full catalogue for this account and library."""
+        return media_type == MediaType.AUDIOBOOK
+
     async def get_library_audiobooks(self) -> AsyncGenerator[Audiobook]:
         """
         Get Audiobook libraries.
@@ -853,11 +857,17 @@ for more details.
                 if not response.results:
                     break
                 book_ids = [x.id_ for x in response.results]
-                # store uuids
-                self.libraries.audiobooks[book_lib_id].item_ids.update(book_ids)
-                # use expanded version for chapters/ caching.
+                # Only expose books in Browse that the account's expanded lookup returned.
                 books_expanded = await self._client.get_library_item_batch_book(item_ids=book_ids)
+                expanded_ids = {book.id_ for book in books_expanded}
+                for missing_id in set(book_ids) - expanded_ids:
+                    # Missing expansion is not proof that the source stopped listing this item.
+                    self.report_skipped_sync_item(
+                        MediaType.AUDIOBOOK, missing_id, MediaNotFoundError("Book details missing")
+                    )
                 for book_expanded in books_expanded:
+                    if book_expanded.id_ not in book_ids:
+                        continue
                     # If the book has no audiofiles, we skip -> ebook only.
                     if len(book_expanded.media.tracks) == 0:
                         continue
@@ -869,6 +879,7 @@ for more details.
                         token=self._client.token,
                         base_url=str(self.get_setup_value(CONF_URL)).rstrip("/"),
                     )
+                    self.libraries.audiobooks[book_lib_id].item_ids.add(book_expanded.id_)
                     yield mass_audiobook
 
     @handle_refresh_token

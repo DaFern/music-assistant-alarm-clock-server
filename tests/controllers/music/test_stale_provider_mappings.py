@@ -220,3 +220,60 @@ async def test_nothing_is_removed_when_the_listed_ids_do_not_match_the_library(
 
     assert _removed_mappings(mass) == []
     assert "Not removing stale album mappings" in caplog.text
+
+
+class AuthoritativeLibraryProvider(LocalLibraryProvider):
+    """Source with a full listing scoped to its connected account."""
+
+    def has_authoritative_library_snapshot(self, media_type: MediaType) -> bool:
+        """Reconcile only the media types covered by the listing."""
+        return media_type == MediaType.ALBUM
+
+
+async def test_authoritative_sync_prunes_revoked_mapping_without_previous_cache() -> None:
+    """A shared catalogue item loses only the revoked account's mapping."""
+    mappings = [*MAPPING_ROWS, {"item_id": 3, "provider_item_id": "revoked"}]
+    mass = _build_mass(mapping_rows=mappings)
+    mass.cache.get.return_value = None
+    await _build_provider(mass, cls=AuthoritativeLibraryProvider).sync_library(MediaType.ALBUM)
+
+    controller = mass.music.get_controller.return_value
+    assert set(_removed_mappings(mass)) == {
+        (1, INSTANCE_ID, "replaced_1"),
+        (3, INSTANCE_ID, "revoked"),
+    }
+    controller.remove_item_from_library.assert_not_awaited()
+    controller.set_provider_mappings.assert_not_awaited()
+
+
+async def test_authoritative_sync_preserves_known_skipped_out_of_snapshot() -> None:
+    """A known item which could not be parsed is not a confirmed revocation."""
+    mappings = [*MAPPING_ROWS, {"item_id": 3, "provider_item_id": "skipped"}]
+    mass = _build_mass(mapping_rows=mappings)
+    provider = _build_provider(mass, cls=AuthoritativeLibraryProvider)
+    provider.skip_item_id = "skipped"
+    await provider.sync_library(MediaType.ALBUM)
+
+    assert _removed_mappings(mass) == [(1, INSTANCE_ID, "replaced_1")]
+
+
+async def test_authoritative_sync_does_not_prune_after_incomplete_run() -> None:
+    """An incomplete listing is not evidence that access was removed."""
+    mappings = [*MAPPING_ROWS, {"item_id": 3, "provider_item_id": "unknown"}]
+    mass = _build_mass(mapping_rows=mappings)
+    provider = _build_provider(mass, cls=AuthoritativeLibraryProvider)
+    provider.skip_unidentified = True
+    await provider.sync_library(MediaType.ALBUM)
+
+    assert _removed_mappings(mass) == []
+
+
+async def test_successful_empty_authoritative_snapshot_removes_account_mappings() -> None:
+    """A complete, genuinely empty source must not retain stale results."""
+    mass = _build_mass(listed_albums={})
+    provider = _build_provider(mass, cls=AuthoritativeLibraryProvider)
+    provider.listed_albums = {}
+    await provider.sync_library(MediaType.ALBUM)
+
+    assert len(_removed_mappings(mass)) == len(MAPPING_ROWS)
+    assert all(provider_id == INSTANCE_ID for _, provider_id, _ in _removed_mappings(mass))

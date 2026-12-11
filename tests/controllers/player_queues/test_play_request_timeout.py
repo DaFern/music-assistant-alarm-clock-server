@@ -16,6 +16,7 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 import pytest
+from music_assistant_models.auth import User
 from music_assistant_models.enums import MediaType, QueueOption
 from music_assistant_models.errors import PlayerCommandFailed
 from music_assistant_models.media_items import ItemMapping, ProviderMapping, Track
@@ -168,7 +169,10 @@ async def test_a_slow_resolution_leaves_the_queue_with_its_user() -> None:
     data.userid = "user-a"
 
     with (
-        patch(f"{QUEUE_LOADER}.get_current_user", Mock(return_value=Mock(user_id="user-b"))),
+        patch(
+            f"{QUEUE_LOADER}.get_current_user",
+            Mock(return_value=User(user_id="user-b", username="B", role="user")),
+        ),
         pytest.raises(PlayerCommandFailed),
     ):
         await ctrl.play_media("q1", _track("slow"), QueueOption.REPLACE)
@@ -220,7 +224,10 @@ async def test_a_quick_resolution_plays_for_the_requesting_user() -> None:
     data: PlayerQueueData = ctrl._queue_data["q1"]
     data.userid = "user-a"
 
-    with patch(f"{QUEUE_LOADER}.get_current_user", Mock(return_value=Mock(user_id="user-b"))):
+    with patch(
+        f"{QUEUE_LOADER}.get_current_user",
+        Mock(return_value=User(user_id="user-b", username="B", role="user")),
+    ):
         await ctrl.play_media("q1", _track("new"), QueueOption.REPLACE)
 
     assert data.userid == "user-b"

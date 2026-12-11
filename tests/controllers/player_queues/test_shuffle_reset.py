@@ -156,6 +156,7 @@ def _controller(**queue_kwargs: Any) -> Any:
     ctrl.get_next_item = Mock(return_value=None)  # type: ignore[method-assign]
     ctrl.get_config_value = Mock(return_value=QueueOption.REPLACE.value)  # type: ignore[method-assign]
     ctrl._managed_pool = Mock()
+    ctrl._managed_pool._materialized = {}
     ctrl._managed_pool.fill = AsyncMock(
         side_effect=lambda *_args, **_kwargs: [_track(item_id) for item_id in ALBUM_TRACKS]
     )
@@ -163,6 +164,9 @@ def _controller(**queue_kwargs: Any) -> Any:
     ctrl._smart_shuffle.is_enabled = Mock(return_value=True)
     ctrl._smart_shuffle.arrange = AsyncMock(side_effect=lambda _queue, items: list(items)[::-1])
     ctrl._media_resolver = Mock()
+    ctrl._media_resolver.get_dynamic_source_tracks = AsyncMock(
+        side_effect=lambda *_a, **_kw: [_track(item_id) for item_id in ALBUM_TRACKS]
+    )
     ctrl._media_resolver._resolve_media_items = AsyncMock(
         side_effect=lambda *_args, **_kwargs: [_track(item_id) for item_id in ALBUM_TRACKS]
     )
@@ -445,13 +449,8 @@ async def test_taking_over_a_dynamic_queue_drops_the_imposed_shuffle(option: Que
     assert _queue(ctrl).smart_shuffle_active is False
 
 
-async def test_a_dynamic_queues_shuffle_is_dropped_even_if_nothing_resolves() -> None:
-    """
-    The source is replaced whether or not the media resolves, so its shuffle goes either way.
-
-    The media type is only known once an item resolves, so the shuffle state is settled inside the
-    resolve loop - which a batch that yields nothing never reaches.
-    """
+async def test_a_failed_request_keeps_the_dynamic_queues_shuffle() -> None:
+    """A failed replacement must leave the previous source, shuffle and smart mix intact."""
     ctrl = _controller(shuffle_enabled=True, smart_shuffle_active=True, is_dynamic=True)
     _load_dynamic_pool(ctrl)
     ctrl.mass.music.get_item_by_uri = AsyncMock(side_effect=MediaNotFoundError("gone"))
@@ -459,9 +458,9 @@ async def test_a_dynamic_queues_shuffle_is_dropped_even_if_nothing_resolves() ->
     with pytest.raises(MediaNotFoundError):
         await ctrl.play_media("q1", "test://track/gone", QueueOption.REPLACE_NEXT)
 
-    assert _queue(ctrl).is_dynamic is False
-    assert _queue(ctrl).shuffle_enabled is False
-    assert _queue(ctrl).smart_shuffle_active is False
+    assert _queue(ctrl).is_dynamic is True
+    assert _queue(ctrl).shuffle_enabled is True
+    assert _queue(ctrl).smart_shuffle_active is True
 
 
 async def test_replace_next_over_a_dynamic_queue_drops_the_imposed_shuffle() -> None:

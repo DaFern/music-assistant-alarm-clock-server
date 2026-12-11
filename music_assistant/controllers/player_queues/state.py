@@ -59,6 +59,8 @@ class PlayerQueueData:
     credited_albums: set[Album] = field(default_factory=set)
     # the user this queue plays for (drives per-user recency/filtering). Persisted.
     userid: str | None = None
+    # Distinguishes confirmed anonymous/shared playback from an unattributed legacy queue.
+    playback_profile_known: bool = False
     # pinned autoplay/crossfade toggle overrides; None = follow the global default. Persisted.
     autoplay_override: bool | None = None
     crossfade_override: bool | None = None
@@ -66,6 +68,7 @@ class PlayerQueueData:
     # runtime-only fields below; not persisted, reset to these defaults on restart
     prev_state: CompareState | None = None
     transitioning: bool = False
+    profile_committing: bool = False
     play_action_refcount: int = 0
     last_counted_play: str | None = None
     # session_id whose flow stream was fully generated
@@ -124,6 +127,7 @@ class PlayerQueueData:
             ),
             "source_items": [item.to_dict() for item in self.source_items],
             "userid": self.userid,
+            "playback_profile_known": self.playback_profile_known,
             "autoplay_override": self.autoplay_override,
             "crossfade_override": self.crossfade_override,
         }
@@ -215,6 +219,9 @@ class PlayerQueueData:
             enqueued_media_items=enqueued_media_items,
             credited_albums=credited_albums,
             userid=state_data.get("userid"),
+            playback_profile_known=state_data.get(
+                "playback_profile_known", bool(state_data.get("userid"))
+            ),
             autoplay_override=state_data.get("autoplay_override"),
             crossfade_override=state_data.get("crossfade_override"),
         )

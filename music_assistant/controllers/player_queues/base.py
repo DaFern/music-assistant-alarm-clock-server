@@ -16,7 +16,7 @@ from music_assistant.models.core_controller import CoreController
 
 if TYPE_CHECKING:
     from music_assistant_models.enums import QueueOption
-    from music_assistant_models.media_items import MediaItemType
+    from music_assistant_models.media_items import MediaItemType, Track
     from music_assistant_models.player_queue import PlayerQueue
     from music_assistant_models.queue_item import QueueItem
 
@@ -61,6 +61,8 @@ class _PlayerQueuesBase(CoreController):
         ) -> None: ...
         def is_smart_shuffle_active(self, queue: PlayerQueue) -> bool: ...
         def store_sources(self, queue: PlayerQueue, items: list[MediaItemType]) -> None: ...
+        async def get_tracks_for_playback(self, media_item: MediaItemType) -> list[Track]: ...
+        async def get_dynamic_source_tracks(self, item: MediaItemType) -> list[Track]: ...
         async def load(
             self,
             queue_id: str,

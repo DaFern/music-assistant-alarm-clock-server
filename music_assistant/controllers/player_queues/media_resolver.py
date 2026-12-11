@@ -702,6 +702,8 @@ class MediaResolver:
         sort_by: str | None = None,
         start_from_beginning: bool = False,
         keep_preceding_items: bool = False,
+        defer_history: bool = False,
+        deferred_credits: list[MediaItemType] | None = None,
     ) -> list[MediaItemType]:
         """
         Resolve/unwrap media items to enqueue.
@@ -716,6 +718,8 @@ class MediaResolver:
         :param keep_preceding_items: For a playlist/album, move the tracks before start_item
             behind the rest instead of dropping them, so the full item is returned with
             start_item first.
+        :param defer_history: Let the queue transaction credit containers only after validation.
+        :param deferred_credits: Collector for container history after a successful queue commit.
         """
         # resolve Itemmapping to full media item
         if isinstance(media_item, ItemMapping):
@@ -730,7 +734,10 @@ class MediaResolver:
                 sort_by=sort_by,
                 keep_preceding_items=keep_preceding_items,
             )
-            self._mark_container_played(media_item, playlist_tracks, userid, queue_id)
+            if not defer_history:
+                self._mark_container_played(media_item, playlist_tracks, userid, queue_id)
+            elif deferred_credits is not None and playlist_tracks:
+                deferred_credits.append(media_item)
             return list(playlist_tracks)
         if media_item.media_type == MediaType.ARTIST:
             media_item = cast("Artist", media_item)
@@ -739,7 +746,10 @@ class MediaResolver:
                 artist_items = await self.get_author_narrator_audiobooks(media_item, userid)
             else:
                 artist_items = await self.get_artist_tracks(media_item)
-            self._mark_container_played(media_item, artist_items, userid, queue_id)
+            if not defer_history:
+                self._mark_container_played(media_item, artist_items, userid, queue_id)
+            elif deferred_credits is not None and artist_items:
+                deferred_credits.append(media_item)
             return list(artist_items)
         if media_item.media_type == MediaType.ALBUM:
             media_item = cast("Album", media_item)
@@ -754,7 +764,10 @@ class MediaResolver:
         if media_item.media_type == MediaType.GENRE:
             media_item = cast("Genre", media_item)
             genre_tracks = await self.get_genre_tracks(media_item, start_item)
-            self._mark_container_played(media_item, genre_tracks, userid, queue_id)
+            if not defer_history:
+                self._mark_container_played(media_item, genre_tracks, userid, queue_id)
+            elif deferred_credits is not None and genre_tracks:
+                deferred_credits.append(media_item)
             return list(genre_tracks)
         if media_item.media_type == MediaType.AUDIOBOOK:
             media_item = cast("Audiobook", media_item)
@@ -798,7 +811,10 @@ class MediaResolver:
             episodes = await self.get_next_podcast_episodes(
                 media_item, start_item, userid=userid, start_from_beginning=start_from_beginning
             )
-            self._mark_container_played(media_item, episodes, userid, queue_id)
+            if not defer_history:
+                self._mark_container_played(media_item, episodes, userid, queue_id)
+            elif deferred_credits is not None and episodes:
+                deferred_credits.append(media_item)
             return list(episodes)
         if media_item.media_type == MediaType.PODCAST_EPISODE:
             media_item = cast("PodcastEpisode", media_item)
@@ -809,11 +825,26 @@ class MediaResolver:
             )
         if media_item.media_type == MediaType.FOLDER:
             media_item = cast("BrowseFolder", media_item)
-            return list(await self._get_folder_tracks(media_item))
+            return list(
+                await self._get_folder_tracks(
+                    media_item,
+                    userid=userid,
+                    queue_id=queue_id,
+                    defer_history=defer_history,
+                    deferred_credits=deferred_credits,
+                )
+            )
         # all other: single track or radio item
         return [cast("MediaItemType", media_item)]
 
-    async def _get_folder_tracks(self, folder: BrowseFolder) -> list[Track]:
+    async def _get_folder_tracks(
+        self,
+        folder: BrowseFolder,
+        userid: str | None = None,
+        queue_id: str | None = None,
+        defer_history: bool = False,
+        deferred_credits: list[MediaItemType] | None = None,
+    ) -> list[Track]:
         """Fetch (playable) tracks for given browse folder."""
         self.logger.info(
             "Fetching tracks to play for folder %s",
@@ -830,7 +861,13 @@ class MediaResolver:
                 continue
             try:
                 # recursively fetch tracks from all media types
-                resolved = await self._resolve_media_items(item)
+                resolved = await self._resolve_media_items(
+                    item,
+                    userid=userid,
+                    queue_id=queue_id,
+                    defer_history=defer_history,
+                    deferred_credits=deferred_credits,
+                )
             except MediaNotFoundError:
                 # best-effort: skip child items/subfolders that are empty or unreachable
                 # so a single bad entry does not abort playback of the whole folder

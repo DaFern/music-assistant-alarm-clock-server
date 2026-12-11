@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import random
+import re
 import time
 from typing import TYPE_CHECKING, Any, Final, cast
 
@@ -92,7 +93,10 @@ from music_assistant.controllers.player_queues.smart_shuffle import SmartShuffle
 from music_assistant.controllers.player_queues.state import PlayerQueueData
 from music_assistant.controllers.player_queues.stream_feeder import StreamFeederMixin
 from music_assistant.controllers.players.helpers import is_own_client_player
-from music_assistant.controllers.webserver.helpers.auth_middleware import get_current_user
+from music_assistant.controllers.webserver.helpers.auth_middleware import (
+    get_current_user,
+    has_scope,
+)
 from music_assistant.helpers.api import api_command
 from music_assistant.helpers.config_entries import PLAYBACK_TARGET_TYPES
 from music_assistant.helpers.one_shot_briefing import (
@@ -278,6 +282,50 @@ class PlayerQueuesController(QueueLoaderMixin, PlaybackTrackerMixin, StreamFeede
         """Return PlayerQueue by queue_id or None if not found."""
         queue_data = self._queue_data.get(queue_id)
         return queue_data.queue if queue_data else None
+
+    @api_command("player_queues/playback_profile", required_scope=Scope.QUEUES_READ)
+    async def get_playback_profile(self, queue_id: str) -> dict[str, str | None]:
+        """Return a viewer-authorized library label, never an account identifier."""
+        self._check_player_permission(queue_id)
+        if (data := self._queue_data.get(queue_id)) is None:
+            raise PlayerUnavailableError("Queue is not available")
+        if data.profile_committing:
+            return {"status": "unknown", "display_name": None}
+        if not data.queue.active:
+            return {"status": "external", "display_name": None}
+        if not data.items:
+            return {"status": "empty", "display_name": None}
+        if data.userid is None:
+            return {
+                "status": "shared" if data.playback_profile_known else "unknown",
+                "display_name": None,
+            }
+        owner_id = data.userid
+        owner = await self.mass.webserver.auth.get_user(owner_id)
+        if (
+            self._queue_data.get(queue_id) is not data
+            or data.userid != owner_id
+            or not data.items
+            or not data.queue.active
+            or data.profile_committing
+        ):
+            return {"status": "unknown", "display_name": None}
+        if owner is None:
+            return {"status": "unknown", "display_name": None}
+        viewer = get_current_user()
+        if viewer is None or (
+            viewer.user_id != owner.user_id and not has_scope(viewer, Scope.USERS_READ)
+        ):
+            return {"status": "private", "display_name": None}
+        # Never fall back to username: it may be an email address or internal account ID.
+        if (
+            not owner.display_name
+            or not owner.display_name.strip()
+            or owner.display_name.strip() == owner.user_id
+            or re.search(r"\S+@\S+\.\S+", owner.display_name)
+        ):
+            return {"status": "unknown", "display_name": None}
+        return {"status": "named", "display_name": owner.display_name}
 
     def queue_data(self, queue_id: str) -> PlayerQueueData:
         """
@@ -2582,6 +2630,8 @@ class PlayerQueuesController(QueueLoaderMixin, PlaybackTrackerMixin, StreamFeede
     def _clear(self, queue_id: str, skip_stop: bool = False) -> None:
         """Drop the queue's items and playback position, leaving user settings untouched."""
         queue = self._queue_data[queue_id].queue
+        self._queue_data[queue_id].userid = None
+        self._queue_data[queue_id].playback_profile_known = False
         self.mass.streams.audio_processing.clear(queue_id)
         self.store_sources(queue, [])
         if queue.is_dynamic:

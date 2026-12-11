@@ -78,12 +78,16 @@ def _controller(**queue_kwargs: Any) -> Any:
     ctrl.get_next_item = Mock(return_value=None)  # type: ignore[method-assign]
     ctrl.get_config_value = Mock(return_value=QueueOption.REPLACE.value)  # type: ignore[method-assign]
     ctrl._managed_pool = Mock()
+    ctrl._managed_pool._materialized = {}
     ctrl._managed_pool.fill = AsyncMock(
         side_effect=lambda *_a, **_kw: [_track(item_id) for item_id in NEW_TRACKS]
     )
     ctrl._smart_shuffle = Mock()
     ctrl._smart_shuffle.is_enabled = Mock(return_value=False)
     ctrl._media_resolver = Mock()
+    ctrl._media_resolver.get_dynamic_source_tracks = AsyncMock(
+        side_effect=lambda *_a, **_kw: [_track(item_id) for item_id in NEW_TRACKS]
+    )
     ctrl._media_resolver._resolve_media_items = AsyncMock(
         side_effect=lambda *_a, **_kw: [_track(item_id) for item_id in NEW_TRACKS]
     )
@@ -247,7 +251,8 @@ async def test_replacing_a_dynamic_queue_hides_the_rebuild_from_clients() -> Non
 
     await ctrl.play_media("q1", _playlist("dyn1", dynamic=True), QueueOption.REPLACE)
 
-    assert observed == [True]
+    # The provider fetch now happens against isolated staging state: live playback remains intact.
+    assert observed == [False]
     # and the flag is handed back afterwards, or the queue would stop reconciling for good
     assert ctrl._queue_data["q1"].transitioning is False
 

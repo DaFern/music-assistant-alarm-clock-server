@@ -26,6 +26,7 @@ from music_assistant_models.media_items import (
     Track,
 )
 from music_assistant_models.player_queue import PlayerQueue
+from music_assistant_models.queue_item import QueueItem
 
 from music_assistant.controllers.player_queues import PlayerQueuesController
 from music_assistant.controllers.player_queues.media_resolver import MediaResolver
@@ -174,6 +175,8 @@ async def test_enqueued_item_mapping_counts_as_user_initiated() -> None:
     ctrl.on_player_update = Mock()  # type: ignore[method-assign]
     ctrl.store_sources = Mock()  # type: ignore[method-assign]
     ctrl._enqueue_with_option = AsyncMock()  # type: ignore[method-assign]
+    ctrl._managed_pool = Mock()
+    ctrl._managed_pool._materialized = {}
     ctrl._media_resolver = Mock()
     ctrl._media_resolver._resolve_media_items = AsyncMock(return_value=[track])
     queue = PlayerQueue(queue_id="q1", active=True, display_name="Q1", available=True, items=0)
@@ -250,6 +253,9 @@ def _play_media_controller(
     ctrl._enqueue_with_option = AsyncMock()  # type: ignore[method-assign]
     ctrl._media_resolver = Mock()
     ctrl._media_resolver._resolve_media_items = AsyncMock(return_value=[media_item])
+    ctrl._managed_pool = Mock()
+    ctrl._managed_pool._materialized = {}
+    ctrl._managed_pool.fill = AsyncMock(return_value=[media_item])
     queue = PlayerQueue(queue_id="q1", active=True, display_name="Q1", available=True, items=0)
     ctrl.get = Mock(return_value=queue)  # type: ignore[method-assign]
     ctrl._queue_data = {"q1": PlayerQueueData(queue=queue)}
@@ -272,6 +278,7 @@ async def test_configured_add_default_keeps_the_previously_enqueued_items() -> N
         },
     )
     ctrl = _play_media_controller(track, QueueOption.ADD.value)
+    ctrl._queue_data["q1"].items = [QueueItem.from_media_item("q1", track)]
     ctrl._queue_data["q1"].enqueued_media_items.append(album)
 
     await ctrl._handle_play_media("q1", track)
@@ -335,6 +342,8 @@ async def test_configured_add_default_feeds_a_dynamic_queue() -> None:
     ctrl = _play_media_controller(track, QueueOption.ADD.value)
     ctrl._enter_dynamic_mode = AsyncMock()  # type: ignore[method-assign]
     queue_data = ctrl._queue_data["q1"]
+    queue_data.items = [QueueItem.from_media_item("q1", track)]
+    ctrl.get_tracks_for_playback = AsyncMock(return_value=[track])  # type: ignore[method-assign]
     queue_data.source_items = [dynamic_playlist]
     queue_data.queue.is_dynamic = True
     ctrl.store_sources = Mock(  # type: ignore[method-assign]

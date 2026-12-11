@@ -48,6 +48,8 @@ async def test_resolving_the_media_to_play_is_throttled() -> None:
     ctrl._apply_shuffle = AsyncMock()  # type: ignore[method-assign]
     ctrl._enqueue_with_option = AsyncMock()  # type: ignore[method-assign]
     ctrl._media_resolver = Mock()
+    ctrl._managed_pool = Mock()
+    ctrl._managed_pool._materialized = {}
     ctrl._media_resolver._resolve_media_items = AsyncMock(
         side_effect=lambda *_, **__: record_bypass([track])
     )

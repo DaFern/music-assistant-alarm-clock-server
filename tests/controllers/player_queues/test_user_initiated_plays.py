@@ -441,5 +441,5 @@ async def test_configured_add_default_feeds_a_dynamic_queue() -> None:
 
     # the pool mixes its tracks in as the source's share, so it is not expanded into the queue too
     cast("AsyncMock", ctrl._media_resolver._resolve_media_items).assert_not_called()
-    blend.assert_awaited_once_with("q1", [track])
+    blend.assert_awaited_once_with("q1", [track], allowed=None)
     assert track in queue_data.source_items

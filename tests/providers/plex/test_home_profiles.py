@@ -706,7 +706,9 @@ async def test_native_setup_finish_encrypts_profile_identity_and_scoped_token() 
         return_value=SimpleNamespace(instance_id="plex-child")
     )
     controller._provider_finish_step_id = lambda _instance: "finish"
-    session: Any = SimpleNamespace(context=SimpleNamespace(domain="plex"), finish_step_id=None)
+    session: Any = SimpleNamespace(
+        context=SimpleNamespace(domain="plex"), finish_step_id=None, finish_options={}
+    )
     result = await SetupFlowMixin._finish_provider_setup(
         controller,
         session,
@@ -733,10 +735,11 @@ async def test_native_reconfigure_is_isolated_and_rolls_back_on_failure(
 
     store = {
         "plex-child": {
+            "values": {},
             "setup_data": {
                 CONF_AUTH_TOKEN: encrypt(CHILD_TOKEN),
                 CONF_PROFILE_ID: encrypt("2"),
-            }
+            },
         },
         "plex-second": {
             "setup_data": {
@@ -752,26 +755,32 @@ async def test_native_reconfigure_is_isolated_and_rolls_back_on_failure(
     controller.get = lambda path: store[path.split("/")[1]]
 
     def set_value(path: str, value: Any) -> None:
-        store[path.split("/")[1]]["setup_data"] = value
+        _, instance, section = path.split("/")
+        store[instance][section] = value
 
     controller.set = set_value
     controller.get_provider_config = AsyncMock(
         return_value=SimpleNamespace(instance_id="plex-child")
     )
     controller.mass = SimpleNamespace(
+        load_provider=AsyncMock(),
         load_provider_config=AsyncMock(
             side_effect=LoginFailed("reauthorize") if reload_fails else None
-        )
+        ),
     )
     controller.update_provider_last_error = MagicMock()
-    session: Any = SimpleNamespace(context=SimpleNamespace(instance_id="plex-child"))
+    session: Any = SimpleNamespace(
+        context=SimpleNamespace(instance_id="plex-child"), finish_options={"enabled": True}
+    )
     values: dict[str, Any] = {CONF_AUTH_TOKEN: "rotated-child-token", CONF_PROFILE_ID: "2"}
     if reload_fails:
         with pytest.raises(SetupFlowError):
             await SetupFlowMixin._finish_provider_reconfigure(controller, session, values)
         assert store == before
+        controller.mass.load_provider.assert_awaited_once_with("plex-child")
     else:
         await SetupFlowMixin._finish_provider_reconfigure(controller, session, values)
+        assert store["plex-child"]["values"] == session.finish_options
         stored = store["plex-child"]["setup_data"]
         assert cipher.decrypt(stored[CONF_PROFILE_ID].encode()).decode() == "2"
         assert cipher.decrypt(stored[CONF_AUTH_TOKEN].encode()).decode() == "rotated-child-token"

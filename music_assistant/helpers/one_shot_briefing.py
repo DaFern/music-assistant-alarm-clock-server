@@ -72,18 +72,18 @@ async def prepare_briefing(
         async with asyncio.timeout(30):
             engine = await resolve_tts_engine(mass, tts_engine)
             if engine is None:
-                raise ValueError("Selected TTS engine is unavailable")
+                raise ValueError("Selected TTS engine is unavailable")  # noqa: TRY301 - redact all preparation errors
             # No fallback to another language/engine: preserve the requested assistant.
             details = await query_tts_engine(
                 engine, message, language, timeout=25, options={"voice": voice} if voice else None
             )
             duration = details.duration
             if duration is not None and (not math.isfinite(duration) or not 0 < duration <= 240):
-                raise ValueError("Briefing exceeds the supported duration")
+                raise ValueError("Briefing exceeds the supported duration")  # noqa: TRY301 - redact all preparation errors
             source, _ = await resolve_tts_stream_path(engine, details)
             _resolved_source(source)
             return PreparedBriefing(run_id, source, levels)
-    except Exception:
+    except Exception:  # noqa: BLE001 - sanitize errors from arbitrary TTS engines
         # Engine errors may contain private text, URLs or file paths.
         raise ValueError("Unable to prepare briefing with the selected TTS engine") from None
 
@@ -376,7 +376,7 @@ class OneShotMixer:
         except asyncio.CancelledError:
             plan.state = "cancelled"
             raise
-        except Exception as err:
+        except Exception as err:  # noqa: BLE001 - mixer failures require safe fallback or stop
             plan.state = "failed"
             # Never log a clip URL, token, path, or speech. If nothing has been
             # consumed yet it is safe to continue the original song unchanged.

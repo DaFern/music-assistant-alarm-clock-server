@@ -1701,6 +1701,8 @@ class PlayerQueuesController(
         """Explicit development test: only an idle, empty queue and a library track."""
         self._check_player_permission(queue_id)
         capability = await self.briefing_test_capabilities(queue_id)
+        if capability is None:
+            raise InvalidDataError("Briefing capability check unavailable")
         if not capability["ready"]:
             raise InvalidDataError("; ".join(capability["reasons"]))
         if (
@@ -1731,10 +1733,10 @@ class PlayerQueuesController(
             await self.play_media(queue_id, track_uri, option=QueueOption.ADD)
             items = self._queue_data[queue_id].items
             if len(items) != 1 or items[0].uri != track_uri:
-                raise InvalidDataError("The Music Assistant queue changed; test not started")
+                raise InvalidDataError("The Music Assistant queue changed; test not started")  # noqa: TRY301 - release the prepared clip on rejection
             player = self.mass.players.get_player(queue_id)
             if player is None:
-                raise PlayerUnavailableError("Test player became unavailable")
+                raise PlayerUnavailableError("Test player became unavailable")  # noqa: TRY301 - release the prepared clip on rejection
             owner = {
                 "run_id": run_id,
                 "item_id": items[0].queue_item_id,
@@ -1830,6 +1832,8 @@ class PlayerQueuesController(
     async def alarm_capabilities(self, queue_id: str) -> dict[str, Any]:
         """Versioned scheduled-alarm contract; legacy test APIs are not sufficient."""
         result = await self.briefing_test_capabilities(queue_id, preserve_queue=True)
+        if result is None:
+            raise InvalidDataError("Alarm capability check unavailable")
         queue_data = self._queue_data[queue_id]
         queue = queue_data.queue
         repeat_mode = getattr(queue.repeat_mode, "value", queue.repeat_mode)
@@ -1873,6 +1877,8 @@ class PlayerQueuesController(
         """Start a selected library song, optionally with one finite delayed briefing."""
         self._check_player_permission(queue_id)
         capability = await self.alarm_capabilities(queue_id)
+        if capability is None:
+            raise InvalidDataError("Alarm capability check unavailable")
         if not capability["ready"]:
             raise InvalidDataError("; ".join(capability["reasons"]))
         if queue_modes is None:
@@ -1917,13 +1923,13 @@ class PlayerQueuesController(
         try:
             media = await self.mass.music.get_item_by_uri(track_uri)
             if not isinstance(media, Track) or not media.available:
-                raise InvalidDataError("The selected alarm track is unavailable")
+                raise InvalidDataError("The selected alarm track is unavailable")  # noqa: TRY301 - roll back leased queue modes
             # Use MA's normal QueueItem builder, but not normal ADD's tail shuffle
             # or queue-source replacement policy. Append to the current live list.
-            item = build_queue_item(queue_id, media)
+            item = build_queue_item(queue_id, media, userid=self._queue_data[queue_id].userid)
             player = self.mass.players.get_player(queue_id)
             if player is None:
-                raise PlayerUnavailableError("Alarm player became unavailable")
+                raise PlayerUnavailableError("Alarm player became unavailable")  # noqa: TRY301 - roll back leased queue modes
             queue = self._queue_data[queue_id].queue
             prior = queue.current_item
             resume = (
@@ -2114,61 +2120,6 @@ class PlayerQueuesController(
             )
         return result
 
-    async def _alarm_release(
-        self,
-        queue_id: str,
-        run_id: str,
-        owner: dict[str, Any],
-    ) -> dict[str, Any]:
-        """Release verified ownership while the caller holds the queue lock."""
-        mixer = self.mass.streams.audio.briefings
-        data = self._queue_data[queue_id]
-        player = self.mass.players.get_player(queue_id)
-        assert player is not None
-        session_id = data.session_id
-        mixer.cancel(queue_id, run_id)
-        await self._handle_stop(queue_id)
-        if data.session_id is not None or mixer.owner(queue_id, run_id, session_id) is None:
-            return {"protocol": 2, "owned": False}
-        mixer.cancel_queue(queue_id)
-        # Filter the current list, not the original queue. Same-song copies
-        # and all additions, deletions and reordering by the user survive.
-        data.queue.current_index = None
-        data.queue.index_in_buffer = None
-        data.queue.current_item = None
-        self.update_items(
-            queue_id, [item for item in data.items if item.queue_item_id != owner["item_id"]]
-        )
-        key = (queue_id, run_id)
-        result = {"protocol": 2, "owned": True, "state": "idle", "restored": False}
-        mixer.alarm_releases[key] = result
-        mixer.alarm_segments.pop(key, None)
-        try:
-            if (
-                player.state.volume_level == owner["volume_level"]
-                and type(owner["original_volume"]) is int
-            ):
-                await self.mass.players.cmd_volume_set(queue_id, owner["original_volume"])
-            prior_id = owner.get("resume_item_id")
-            if (
-                data.session_id is None
-                and player.state.active_source in (None, queue_id)
-                and not player.state.active_group
-                and not player.state.synced_to
-                and len(player.state.group_members or ()) <= 1
-                and prior_id
-                and any(item.queue_item_id == prior_id for item in data.items)
-            ):
-                await self._play_index(queue_id, prior_id, owner["resume_position"], False)
-                result.update(state="playing", restored=True)
-            await self._restore_alarm_queue_modes(queue_id, owner.get("queue_modes"))
-        except BaseException:
-            # Record uncertainty before returning/raising. Never retry a restore
-            # dispatch after it may have reached the player.
-            result["restoration_failed"] = True
-            raise
-        return dict(result)
-
     @api_command("player_queues/alarm_volume", required_scope=Scope.QUEUES_CONTROL)
     @handle_play_action
     async def alarm_volume(
@@ -2184,6 +2135,8 @@ class PlayerQueuesController(
         ):
             raise InvalidDataError("Alarm volume must be between 1 and 100 percent")
         status = await self.alarm_control(queue_id, run_id, "status")
+        if status is None:
+            raise InvalidDataError("Alarm ownership check unavailable")
         if not status["owned"]:
             return {**status, "protocol": 2}
         mixer = self.mass.streams.audio.briefings
@@ -3201,6 +3154,61 @@ class PlayerQueuesController(
             translation_args=[queue.display_name, protocol.display_name],
         )
 
+    async def _alarm_release(
+        self,
+        queue_id: str,
+        run_id: str,
+        owner: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Release verified ownership while the caller holds the queue lock."""
+        mixer = self.mass.streams.audio.briefings
+        data = self._queue_data[queue_id]
+        player = self.mass.players.get_player(queue_id)
+        assert player is not None
+        session_id = data.session_id
+        mixer.cancel(queue_id, run_id)
+        await self._handle_stop(queue_id)
+        if data.session_id is not None or mixer.owner(queue_id, run_id, session_id) is None:
+            return {"protocol": 2, "owned": False}
+        mixer.cancel_queue(queue_id)
+        # Filter the current list, not the original queue. Same-song copies
+        # and all additions, deletions and reordering by the user survive.
+        data.queue.current_index = None
+        data.queue.index_in_buffer = None
+        data.queue.current_item = None
+        self.update_items(
+            queue_id, [item for item in data.items if item.queue_item_id != owner["item_id"]]
+        )
+        key = (queue_id, run_id)
+        result = {"protocol": 2, "owned": True, "state": "idle", "restored": False}
+        mixer.alarm_releases[key] = result
+        mixer.alarm_segments.pop(key, None)
+        try:
+            if (
+                player.state.volume_level == owner["volume_level"]
+                and type(owner["original_volume"]) is int
+            ):
+                await self.mass.players.cmd_volume_set(queue_id, owner["original_volume"])
+            prior_id = owner.get("resume_item_id")
+            if (
+                data.session_id is None
+                and player.state.active_source in (None, queue_id)
+                and not player.state.active_group
+                and not player.state.synced_to
+                and len(player.state.group_members or ()) <= 1
+                and prior_id
+                and any(item.queue_item_id == prior_id for item in data.items)
+            ):
+                await self._play_index(queue_id, prior_id, owner["resume_position"], False)
+                result.update(state="playing", restored=True)
+            await self._restore_alarm_queue_modes(queue_id, owner.get("queue_modes"))
+        except BaseException:
+            # Record uncertainty before returning/raising. Never retry a restore
+            # dispatch after it may have reached the player.
+            result["restoration_failed"] = True
+            raise
+        return dict(result)
+
     def _schedule_queue_save(self, queue_id: str) -> None:
         """Schedule the debounced write of the queue's state (and changed items) to the cache."""
         self.mass.call_later(
@@ -4102,21 +4110,8 @@ class PlayerQueuesController(
             if target_player is None:
                 raise PlayerUnavailableError(f"Player {queue_id} is not available")
             session_id = self._open_session(queue_id, queue_data)
-            if briefing is not None:
-                if not self.mass.streams.audio.briefings.arm(
-                    queue_id,
-                    queue_data.session_id,
-                    briefing.run_id,
-                    briefing.source,
-                    levels=briefing.levels,
-                    ttl=120,
-                ):
-                    raise InvalidDataError("Briefing run was already attempted")
-            if briefing_owner is not None:
-                self.mass.streams.audio.briefings.bind_owner(
-                    queue_id, queue_data.session_id, briefing_owner
-                )
-                await self.mass.players.cmd_volume_set(queue_id, briefing_owner["volume_level"])
+            if briefing is not None or briefing_owner is not None:
+                await self._bind_briefing(queue_id, session_id, briefing, briefing_owner)
             # handle resume point of audiobook(chapter) or podcast(episode)
             if seek_position is None:
                 seek_position = (
@@ -4217,6 +4212,23 @@ class PlayerQueuesController(
         queue_data.flow_queue_exhausted = None
         queue_data.sleep_timer_stopped_target = None
         queue_data.halted_by_command = False
+
+    async def _bind_briefing(
+        self,
+        queue_id: str,
+        session_id: str,
+        briefing: PreparedBriefing | None,
+        owner: dict[str, Any] | None,
+    ) -> None:
+        """Bind speech and alarm ownership to the newly opened playback session."""
+        mixer = self.mass.streams.audio.briefings
+        if briefing is not None and not mixer.arm(
+            queue_id, session_id, briefing.run_id, briefing.source, levels=briefing.levels, ttl=120
+        ):
+            raise InvalidDataError("Briefing run was already attempted")
+        if owner is not None:
+            mixer.bind_owner(queue_id, session_id, owner)
+            await self.mass.players.cmd_volume_set(queue_id, owner["volume_level"])
 
     def _open_session(self, queue_id: str, queue_data: PlayerQueueData) -> str:
         """Start a new playback session of the queue and return its id."""

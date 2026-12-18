@@ -270,6 +270,7 @@ async def test_replacing_a_dynamic_queue_hides_the_rebuild_from_clients() -> Non
     observed: list[bool] = []
 
     def _record_fill(*_args: Any, **_kwargs: Any) -> list[ResolvedItem]:
+        assert _item_ids(ctrl) == list(PLAYING_TRACKS)
         observed.append(ctrl._queue_data["q1"].transitioning)
         return [ResolvedItem(_track(item_id)) for item_id in NEW_TRACKS]
 
@@ -277,8 +278,8 @@ async def test_replacing_a_dynamic_queue_hides_the_rebuild_from_clients() -> Non
 
     await ctrl.play_media("q1", _playlist("dyn1", dynamic=True), QueueOption.REPLACE)
 
-    # The provider fetch now happens against isolated staging state: live playback remains intact.
-    assert observed == [False]
+    # 2.11 keeps the old items visible and suppresses reconciliation during the fetch.
+    assert observed == [True]
     # and the flag is handed back afterwards, or the queue would stop reconciling for good
     assert ctrl._queue_data["q1"].transitioning is False
 

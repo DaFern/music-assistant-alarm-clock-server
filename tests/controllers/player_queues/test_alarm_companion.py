@@ -12,6 +12,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from music_assistant_models.enums import PlaybackState, PlayerType, RepeatMode
 from music_assistant_models.errors import InvalidDataError
+from music_assistant_models.media_items import ProviderMapping, Track
 
 from music_assistant.constants import ATTR_ANNOUNCEMENT_IN_PROGRESS
 from music_assistant.controllers.player_queues.controller import PlayerQueuesController
@@ -66,8 +67,10 @@ def alarm() -> Any:  # noqa: PLR0915
         session_id="session",
         autoplay_override=False,
         play_action_refcount=0,
+        own_play_action=False,
     )
     host.player = SimpleNamespace(
+        offline_by_power_control=False,
         state=SimpleNamespace(
             available=True,
             type=PlayerType.PLAYER,
@@ -104,6 +107,7 @@ def alarm() -> Any:  # noqa: PLR0915
     host.mass.players.get_player.return_value = host.player
     host.mass.players.get_group_and_player_lock = playback_lock
     host.get.return_value = host.queue
+    host._resolve_queue_id.side_effect = lambda queue_id: queue_id
     host.get_item.side_effect = lambda _queue, index: (
         host.data.items[index] if type(index) is int and 0 <= index < len(host.data.items) else None
     )
@@ -150,6 +154,7 @@ def alarm() -> Any:  # noqa: PLR0915
     for name in (
         "briefing_test_capabilities",
         "alarm_capabilities",
+        "alarm_start",
         "alarm_control",
         "alarm_volume",
         "_alarm_stalled",
@@ -176,6 +181,34 @@ async def zero_reports(host: Any, seconds: int = 30) -> dict[str, Any]:
         status = await host.alarm_control(QUEUE, RUN, "status")
     assert isinstance(status, dict)
     return status
+
+
+async def test_alarm_start_preserves_queue_attribution(
+    alarm: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Build a real alarm queue item without replacing the listener's existing queue."""
+    monkeypatch.setattr(
+        "music_assistant.controllers.player_queues.controller.get_tts_engines",
+        AsyncMock(return_value=[]),
+    )
+    alarm.data.userid = "listener"
+    previous = list(alarm.data.items)
+    alarm.mass.music.get_item_by_uri = AsyncMock(
+        return_value=Track(
+            item_id="42",
+            provider="library",
+            name="Wake up",
+            provider_mappings={
+                ProviderMapping(item_id="42", provider_domain="plex", provider_instance="plex1")
+            },
+        )
+    )
+    alarm._play_index = AsyncMock()
+    result = await alarm.alarm_start(QUEUE, "new-run", "library://track/42")
+    assert result["status"] == "playing"
+    assert alarm.data.items[:-1] == previous
+    assert alarm.data.items[-1].userid == "listener"
+    assert alarm._play_index.await_args.args[1] == alarm.data.items[-1].queue_item_id
 
 
 async def test_capabilities_advertise_deployed_contract_without_playback(
@@ -264,7 +297,7 @@ async def test_progress_or_unknown_reports_reset_observation(
 
 async def test_stale_zero_is_not_a_stall_and_provider_jitter_is_tolerated(alarm: Any) -> None:
     """A sparse old zero differs from repeated ten-second provider reports."""
-    await zero_reports(alarm, 0)
+    status = await zero_reports(alarm, 0)
     alarm.now = 60
     assert not (await alarm.alarm_control(QUEUE, RUN, "recover"))["recovered"]
     for _ in range(4):

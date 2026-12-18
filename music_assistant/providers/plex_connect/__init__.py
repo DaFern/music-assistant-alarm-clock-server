@@ -52,7 +52,7 @@ CONF_PLAYER_NAME = "player_name"
 CONF_DEVICE_CLASS = "device_class"
 CONF_PORT = "port"
 # plex.tv device token, stored in setup_data (encrypted) once the player is linked
-CONF_PLEXTV_TOKEN = "plextv_token"
+CONF_PLEXTV_TOKEN = "plextv_token"  # noqa: S105 - config key
 CONF_ACTION_START_LINK = "start_link"
 CONF_ACTION_COMPLETE_LINK = "complete_link"
 CONF_ACTION_UNLINK = "unlink"
@@ -150,17 +150,17 @@ class PlexConnectProvider(PluginProvider):
                 break
             if attempt == 0:
                 self.logger.info(
-                    f"Waiting for Plex provider {self.plex_provider_id} to become available..."
+                    "Waiting for Plex provider %s to become available...", self.plex_provider_id
                 )
             await asyncio.sleep(retry_delay)
         else:
             timeout_seconds = max_retries * retry_delay
             self.logger.error(
-                f"Plex provider {self.plex_provider_id} not found after {timeout_seconds}s"
+                "Plex provider %s not found after %ss", self.plex_provider_id, timeout_seconds
             )
             return
 
-        self.logger.debug(f"Plex provider {self.plex_provider_id} is ready")
+        self.logger.debug("Plex provider %s is ready", self.plex_provider_id)
 
         self._availability = PlayerAvailabilityTracker(self.mass)
         self._on_unload_callbacks.append(
@@ -464,17 +464,20 @@ class PlexConnectProvider(PluginProvider):
         configured_port = self.config.get_value(CONF_PORT)
         # Probe on IPv4 all-interfaces, matching how the remote control server binds
         if isinstance(configured_port, int) and not await is_port_in_use(
-            configured_port, host="0.0.0.0"
+            configured_port,
+            host="0.0.0.0",  # noqa: S104 - probe matches the LAN listener
         ):
             return configured_port
 
         port = await select_free_port(
-            PORT_RANGE_START, PORT_RANGE_START + PORT_RANGE_ATTEMPTS, host="0.0.0.0"
+            PORT_RANGE_START,
+            PORT_RANGE_START + PORT_RANGE_ATTEMPTS,
+            host="0.0.0.0",  # noqa: S104 - probe matches the LAN listener
         )
         if port != configured_port:
             try:
                 self.mass.config.set_raw_provider_config_value(self.instance_id, CONF_PORT, port)
-            except Exception as err:
+            except (KeyError, ValueError) as err:
                 self.logger.debug("Failed to persist port %s: %s", port, err)
         return port
 
@@ -501,7 +504,7 @@ class PlexConnectProvider(PluginProvider):
 
         player = self.mass.players.get_player(self._player_id)
         if not player:
-            self.logger.warning(f"Player {self.mass_player_id} not found")
+            self.logger.warning("Player %s not found", self.mass_player_id)
             return
 
         # Resolve the long-term port for this instance (persisted across restarts)
@@ -531,8 +534,9 @@ class PlexConnectProvider(PluginProvider):
             self._player_instance = instance
             self._instance_player_id = player.player_id
             self.logger.info(
-                f"Plex Connect ready: '{player_name}' is now available in Plex apps "
-                f"on port {self._allocated_port}"
+                "Plex Connect ready: '%s' is now available in Plex apps on port %s",
+                player_name,
+                self._allocated_port,
             )
         except BaseException as err:
             await instance.stop()
@@ -582,13 +586,13 @@ class PlexConnectProvider(PluginProvider):
                 self.mass.create_task(self._restart_player_instance())
                 return
             # Player was removed - stop the instance
-            self.logger.info(f"Player {self.mass_player_id} removed, stopping Plex Connect")
+            self.logger.info("Player %s removed, stopping Plex Connect", self.mass_player_id)
             self.mass.create_task(self._teardown_player_instance())
 
         elif came_available:
             # Player was added - start the instance (if not already running)
             if not self._player_instance:
-                self.logger.info(f"Player {self.mass_player_id} added, starting Plex Connect")
+                self.logger.info("Player %s added, starting Plex Connect", self.mass_player_id)
                 self.mass.create_task(self._setup_player_instance())
 
     def _is_stopping(self) -> bool:

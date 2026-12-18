@@ -1207,7 +1207,7 @@ class PlexProvider(RecommendationPayloadMixin, MusicProvider):
     async def get_myplex_account_and_refresh_token(self, auth_token: str) -> MyPlexAccount:
         """Get a MyPlexAccount object and refresh the token if needed."""
         profile_id = str(self.get_setup_value(CONF_PROFILE_ID) or "")
-        if profile_id and (not auth_token or auth_token == "None"):
+        if profile_id and (not auth_token or auth_token == str(None)):
             raise LoginFailed(ERR_PROFILE_AUTH_FAILED)
         if auth_token == AUTH_TOKEN_UNAUTH:
             if profile_id:

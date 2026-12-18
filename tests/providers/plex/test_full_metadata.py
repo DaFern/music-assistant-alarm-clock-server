@@ -37,7 +37,7 @@ def _make_provider(listing: list[_FakePlexItem], missing: set[int] | None = None
     mock_config = MagicMock()
     mock_config.instance_id = "plex_instance_1"
     config_values = {"library_type": "music", "log_level": "INFO"}
-    mock_config.get_value = lambda key: config_values.get(key)
+    mock_config.get_value = lambda key, default=None: config_values.get(key, default)
     setup_data = {"library_type": "music", "token": "local_auth"}
     mock_mass.config.get = lambda key, default=None: (
         setup_data if str(key).endswith("/setup_data") else default

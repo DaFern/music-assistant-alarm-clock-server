@@ -38,6 +38,7 @@ from music_assistant_models.player_queue import PlayerQueue
 from music_assistant_models.queue_item import QueueItem
 from music_assistant_models.unique_list import UniqueList
 
+from music_assistant.constants import ATTR_PLAY_ACTION_IN_PROGRESS
 from music_assistant.controllers.player_queues import PlayerQueuesController
 from music_assistant.controllers.player_queues.constants import (
     ORDERED_MEDIA_TYPES,
@@ -401,19 +402,22 @@ async def test_an_artist_that_fails_to_load_leaves_the_shuffle_unsettled() -> No
     """
     An artist whose albums can't be fetched is skipped like any item that can't be fetched.
 
-    Over a dynamic queue, the smart mix's shuffle must still go, as when nothing resolves.
+    If nothing resolves, the existing dynamic queue keeps its shuffle and sources.
     """
     ctrl = _controller(shuffle_enabled=True, smart_shuffle_active=True, is_dynamic=True)
     _load_dynamic_pool(ctrl)
     ctrl._media_resolver.get_artist_order = Mock(return_value=ArtistOrder.ALBUMS_BY_RELEASE)
     ctrl._media_resolver._artist_albums = AsyncMock(side_effect=MediaNotFoundError("gone"))
+    _queue(ctrl).extra_attributes[ATTR_PLAY_ACTION_IN_PROGRESS] = False
+    previous = ctrl._queue_data["q1"].to_cache()
 
     with pytest.raises(MediaNotFoundError):
         await ctrl.play_media("q1", _artist(), QueueOption.REPLACE_NEXT)
 
-    assert _queue(ctrl).is_dynamic is False
-    assert _queue(ctrl).shuffle_enabled is False
-    assert _queue(ctrl).smart_shuffle_active is False
+    assert ctrl._queue_data["q1"].to_cache() == previous
+    assert _queue(ctrl).is_dynamic is True
+    assert _queue(ctrl).shuffle_enabled is True
+    assert _queue(ctrl).smart_shuffle_active is True
 
 
 async def test_an_artist_added_to_a_dynamic_queue_is_not_looked_up() -> None:

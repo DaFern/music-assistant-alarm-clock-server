@@ -111,7 +111,7 @@ async def test_two_real_player_servers_keep_independent_queues(monkeypatch: Any)
     base = _PlexServer()
     provider = Mock(instance_id="plex--source")
     provider._plex_server = base
-    provider.mass.players.get_player.return_value = SimpleNamespace(display_name="Speaker")
+    provider.mass.players.get_player.return_value = SimpleNamespace(name="Speaker")
     provider.mass.player_queues.items.return_value = [
         SimpleNamespace(media_item=key) for key in ["1", "2"]
     ]

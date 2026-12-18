@@ -111,7 +111,10 @@ def test_a_restored_queue_is_saved_in_the_same_layout() -> None:
     restored = _restore(STATE_CURRENT, ITEMS_CURRENT)
 
     assert [item.added_by_autoplay for item in restored.items] == [False, True]
-    _assert_same_layout(restored.to_cache(), STATE_CURRENT, "state")
+    assert restored.playback_profile_known is True
+    _assert_same_layout(
+        restored.to_cache(), {**STATE_CURRENT, "playback_profile_known": True}, "state"
+    )
     _assert_same_layout(restored.items_to_cache(), ITEMS_CURRENT, "items")
 
 
@@ -151,6 +154,7 @@ def test_a_queue_saved_by_the_2_11_betas_is_restored() -> None:
         restored.to_cache(),
         {
             **STATE_2_11,
+            "playback_profile_known": bool(STATE_2_11.get("userid")),
             "retired_source_items": [],
             "fade_ordered_until": None,
             "play_next_item_ids": [],

@@ -95,7 +95,7 @@ class QueueSyncMixin:
             if old_idx in self.play_queue_item_ids:
                 new_item_ids[new_idx] = self.play_queue_item_ids[old_idx]
 
-        LOGGER.info(f"Started playback from offset {start_index} (reordered queue)")
+        LOGGER.info("Started playback from offset %s (reordered queue)", start_index)
         return reordered_tracks, new_item_ids
 
     async def _load_remaining_queue_tracks(
@@ -136,7 +136,7 @@ class QueueSyncMixin:
                         track = await self.provider.get_track(track_key)
                         return plex_idx, track, play_queue_item_id
                     except PLEX_FETCH_ERRORS as e:
-                        LOGGER.debug(f"Could not fetch track {track_key}: {e}")
+                        LOGGER.debug("Could not fetch track %s: %s", track_key, type(e).__name__)
                 return plex_idx, None, None
 
             fetch_tasks = [fetch_track(idx, item) for idx, item in remaining_items]
@@ -145,7 +145,7 @@ class QueueSyncMixin:
             tracks_to_add: list[object] = []
             for result in results:
                 if isinstance(result, Exception):
-                    LOGGER.debug(f"Error fetching track: {result}")
+                    LOGGER.debug("Error fetching track: %s", type(result).__name__)
                     continue
                 _plex_idx, track, play_queue_item_id = result  # type: ignore[misc]
                 if track:
@@ -155,7 +155,7 @@ class QueueSyncMixin:
                         self.play_queue_item_ids[ma_idx] = play_queue_item_id
 
             if tracks_to_add:
-                LOGGER.info(f"Adding {len(tracks_to_add)} remaining tracks to queue")
+                LOGGER.info("Adding %s remaining tracks to queue", len(tracks_to_add))
 
                 # Guard against the ADD firing QUEUE_ITEMS_UPDATED before we update
                 # _last_synced_ma_queue_keys, which would trigger a spurious MA→Plex sync.
@@ -175,8 +175,9 @@ class QueueSyncMixin:
                     await self.provider.mass.player_queues.set_shuffle(player_id, shuffle)
 
                 LOGGER.info(
-                    f"Successfully loaded {len(tracks_to_add)} remaining tracks "
-                    f"(total queue: {self._last_synced_ma_queue_length} tracks)"
+                    "Successfully loaded %s remaining tracks (total queue: %s tracks)",
+                    len(tracks_to_add),
+                    self._last_synced_ma_queue_length,
                 )
             else:
                 LOGGER.warning("No valid remaining tracks found in play queue")
@@ -204,7 +205,7 @@ class QueueSyncMixin:
                     if play_queue_item_id:
                         self.play_queue_item_ids[len(all_tracks) - 1] = play_queue_item_id
                 except PLEX_FETCH_ERRORS as e:
-                    LOGGER.debug(f"Could not fetch track {track_key}: {e}")
+                    LOGGER.debug("Could not fetch track %s: %s", track_key, type(e).__name__)
                     continue
 
         if all_tracks:
@@ -218,7 +219,7 @@ class QueueSyncMixin:
                 # Plex's shuffle flag onto the queue once the items have landed.
                 shuffle=False,
             )
-            LOGGER.info(f"Replaced queue with {len(all_tracks)} tracks")
+            LOGGER.info("Replaced queue with %s tracks", len(all_tracks))
 
     def _plex_index_of(self, playqueue: PlayQueue, ma_index: int) -> int | None:
         """
@@ -321,7 +322,7 @@ class QueueSyncMixin:
                     if play_queue_item_id:
                         new_item_mappings[base_index + len(remaining_tracks)] = play_queue_item_id
                 except PLEX_FETCH_ERRORS as e:
-                    LOGGER.debug(f"Could not fetch track {track_key}: {e}")
+                    LOGGER.debug("Could not fetch track %s: %s", track_key, type(e).__name__)
                     continue
 
         if remaining_tracks:
@@ -338,7 +339,9 @@ class QueueSyncMixin:
                 if index <= base_index
             }
             self.play_queue_item_ids.update(new_item_mappings)
-            LOGGER.info(f"Replaced {len(remaining_tracks)} tracks after queue index {base_index}")
+            LOGGER.info(
+                "Replaced %s tracks after queue index %s", len(remaining_tracks), base_index
+            )
         else:
             LOGGER.debug("No tracks after current track in Plex queue")
 
@@ -359,7 +362,7 @@ class QueueSyncMixin:
                     return plex_server.fetchItem(plex_key)
 
                 return await asyncio.to_thread(fetch_item)
-            except Exception as err:
+            except PLEX_FETCH_ERRORS as err:
                 LOGGER.warning(
                     "Could not resolve Plex queue item for player %s (%s)",
                     self._ma_player_id,
@@ -433,7 +436,7 @@ class QueueSyncMixin:
                     len(plex_items),
                 )
                 return True
-        except Exception as err:
+        except Exception as err:  # noqa: BLE001 - any uncertain POST invalidates the old IDs
             # A POST may already have replaced the previous queue before a follow-up
             # GET fails. Never advertise old or partially installed queue identifiers.
             LOGGER.warning(
@@ -500,8 +503,8 @@ class QueueSyncMixin:
         try:
             await self._send_timeline_to_server()
             await self._broadcast_timeline()
-        except Exception as e:
-            LOGGER.debug(f"Error handling state event: {e}")
+        except Exception as e:  # noqa: BLE001 - isolate event bus from failed broadcasts
+            LOGGER.debug("Error handling state event: %s", type(e).__name__)
 
     async def _handle_queue_items_updated(self, event: MassEvent) -> None:
         """Handle queue items being added/removed/reordered."""
@@ -515,5 +518,5 @@ class QueueSyncMixin:
 
         try:
             await self._broadcast_timeline()
-        except Exception as e:
-            LOGGER.debug(f"Error broadcasting timeline: {e}")
+        except Exception as e:  # noqa: BLE001 - isolate event bus from failed broadcasts
+            LOGGER.debug("Error broadcasting timeline: %s", type(e).__name__)

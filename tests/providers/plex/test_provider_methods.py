@@ -670,7 +670,7 @@ class TestStreamDetailsGuards:
     @pytest.mark.asyncio
     async def test_run_async_refreshes_myplex_token(self, music_provider: Any) -> None:
         """Plex API calls should refresh the authenticated account token."""
-        music_provider.get_setup_value = MagicMock(return_value="auth_token")
+        music_provider.get_setup_value = MagicMock(side_effect={"token": "auth_token"}.get)
 
         result = await music_provider._run_async(lambda: "ok")
 

@@ -81,7 +81,7 @@ def _make_provider(sync_on_library_change: bool = True, content_changed_at: str 
         "log_level": "INFO",
         CONF_SYNC_ON_LIBRARY_CHANGE: sync_on_library_change,
     }
-    mock_config.get_value = lambda key: config_values.get(key)
+    mock_config.get_value = lambda key, default=None: config_values.get(key, default)
     setup_data = {"library_type": "music", "token": "local_auth", "local_server_verify_cert": True}
     mock_mass.config.get = lambda key, default=None: (
         setup_data if str(key).endswith("/setup_data") else default

@@ -23,6 +23,7 @@ def _make_provider(token: str | None = "devtoken") -> Any:  # noqa: S107
     player = MagicMock()
     player.name = "Living Room"
     mock_mass.players.get_player.return_value = player
+    mock_mass.players.resolve_player_id.side_effect = lambda player_id: player_id
 
     # setup_data holds the one-time selections plus the (encrypted) plex.tv token;
     # the same dict is returned by mass.config.get and mirrored on config.setup_data so

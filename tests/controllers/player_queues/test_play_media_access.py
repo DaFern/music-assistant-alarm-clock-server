@@ -204,22 +204,24 @@ async def test_an_allowed_item_is_enqueued(mock_get_user: Mock) -> None:
 
 
 @patch(GET_CURRENT_USER)
-async def test_a_blocked_item_does_not_take_the_batch_down(mock_get_user: Mock) -> None:
-    """One refused track is skipped, the rest of the request still plays."""
+async def test_a_blocked_item_rejects_the_entire_batch(mock_get_user: Mock) -> None:
+    """A denied request must not partially replace the queue or credit its first track."""
     mock_get_user.return_value = User(user_id=USER_ID, username=USER_ID, role=UserRole.USER)
     ctrl = _controller()
     _set_sources(ctrl)
 
-    await ctrl.play_media(
-        "q1",
-        [
-            _track("t1", BLOCKED_INSTANCE, BLOCKED_INSTANCE),
-            _track("t2", OWN_INSTANCE, OWN_INSTANCE),
-        ],
-        QueueOption.REPLACE,
-    )
-
-    assert _queued_item_ids(ctrl) == ["t2"]
+    with pytest.raises(MediaNotFoundError) as err:
+        await ctrl.play_media(
+            "q1",
+            [
+                _track("t2", OWN_INSTANCE, OWN_INSTANCE),
+                _track("t1", BLOCKED_INSTANCE, BLOCKED_INSTANCE),
+            ],
+            QueueOption.REPLACE,
+        )
+    assert err.value.translation_key == "media_not_available_for_user"
+    assert _queued_item_ids(ctrl) == []
+    ctrl.mass.music.mark_item_played.assert_not_called()
 
 
 @patch(GET_CURRENT_USER)
@@ -252,16 +254,16 @@ async def test_a_fully_refused_request_leaves_the_queue_with_its_user(
 @pytest.mark.parametrize(
     ("option", "ended", "expected_userids", "expected_owner"),
     [
-        (QueueOption.ADD, False, {"t1": USER_ID, "t3": OTHER_USER_ID}, USER_ID),
-        (QueueOption.NEXT, False, {"t1": USER_ID, "t3": OTHER_USER_ID}, USER_ID),
+        (QueueOption.ADD, False, {"t1": USER_ID, "t3": USER_ID}, USER_ID),
+        (QueueOption.NEXT, False, {"t1": USER_ID, "t3": USER_ID}, USER_ID),
         (QueueOption.REPLACE, False, {"t3": OTHER_USER_ID}, OTHER_USER_ID),
         # an ended queue continues on ADD, anything else starts it afresh
-        (QueueOption.ADD, True, {"t1": USER_ID, "t3": OTHER_USER_ID}, USER_ID),
+        (QueueOption.ADD, True, {"t1": USER_ID, "t3": USER_ID}, USER_ID),
         (QueueOption.NEXT, True, {"t3": OTHER_USER_ID}, OTHER_USER_ID),
     ],
 )
 @patch(GET_CURRENT_USER)
-async def test_each_item_plays_for_whom_enqueued_it(
+async def test_additions_use_the_queue_profile_and_fresh_starts_use_the_requester(
     mock_get_user: Mock,
     option: QueueOption,
     ended: bool,
@@ -271,14 +273,33 @@ async def test_each_item_plays_for_whom_enqueued_it(
     """Adding to someone's queue keeps it theirs; only replacing its content changes the owner."""
     mock_get_user.return_value = User(user_id=USER_ID, username=USER_ID, role=UserRole.USER)
     ctrl = _controller()
-    _set_sources(ctrl)
+    set_music_source_access(
+        ctrl.mass,
+        {
+            OWN_INSTANCE: ProviderAccess(owner=USER_ID, sharing=ProviderSharing.PRIVATE),
+            BLOCKED_INSTANCE: ProviderAccess(owner=OTHER_USER_ID, sharing=ProviderSharing.PRIVATE),
+            EVERYONE_INSTANCE: ProviderAccess(owner=USER_ID, sharing=ProviderSharing.EVERYONE),
+        },
+    )
+    ctrl.mass.webserver.auth.get_user = AsyncMock(return_value=mock_get_user.return_value)
     await ctrl.play_media("q1", _track("t1", OWN_INSTANCE, OWN_INSTANCE), QueueOption.REPLACE)
     ctrl._queue_data["q1"].queue.ended = ended
 
     mock_get_user.return_value = User(
         user_id=OTHER_USER_ID, username=OTHER_USER_ID, role=UserRole.USER
     )
-    await ctrl.play_media("q1", _track("t3", BLOCKED_INSTANCE, BLOCKED_INSTANCE), option)
+    if expected_owner == USER_ID:
+        with pytest.raises(MediaNotFoundError) as err:
+            await ctrl.play_media(
+                "q1", _track("private", BLOCKED_INSTANCE, BLOCKED_INSTANCE), option
+            )
+        assert err.value.translation_key == "media_not_available_for_user"
+        assert _queued_item_ids(ctrl) == ["t1"]
+        track = _track("t3", EVERYONE_INSTANCE, EVERYONE_INSTANCE)
+        ctrl.mass.music.get_item_by_uri = AsyncMock(return_value=track)
+    else:
+        track = _track("t3", BLOCKED_INSTANCE, BLOCKED_INSTANCE)
+    await ctrl.play_media("q1", track, option)
 
     queue_data = cast("PlayerQueueData", ctrl._queue_data["q1"])
     assert {
@@ -318,7 +339,7 @@ async def test_an_added_source_must_be_playable_for_the_queue_owner(
     ctrl.mass.music.get_item = AsyncMock()
     rebuilt_as: list[User | None] = []
     ctrl._enter_dynamic_mode = AsyncMock(
-        side_effect=lambda *_args: rebuilt_as.append(get_current_user())
+        side_effect=lambda *_args, **_kwargs: rebuilt_as.append(get_current_user())
     )
     # a queue that already is dynamic mixes the added source in instead of rebuilding
     ctrl._blend_into_tail = ctrl._enter_dynamic_mode
@@ -335,6 +356,7 @@ async def test_an_added_source_must_be_playable_for_the_queue_owner(
         added = _track("t3", instance, instance)
 
     mock_get_user.return_value = housemate
+    ctrl.mass.music.get_item_by_uri = AsyncMock(return_value=added)
     if refused:
         with pytest.raises(MediaNotFoundError) as err:
             await ctrl.play_media("q1", added, QueueOption.ADD)
@@ -380,7 +402,7 @@ async def test_a_radio_is_fetched_and_built_for_the_queue_owner(
     ctrl.mass.music.get_item = AsyncMock(side_effect=fetch)
     rebuilt_as: list[User | None] = []
     ctrl._enter_dynamic_mode = AsyncMock(
-        side_effect=lambda *_args: rebuilt_as.append(get_current_user())
+        side_effect=lambda *_args, **_kwargs: rebuilt_as.append(get_current_user())
     )
     mock_get_user.return_value = owner
     await ctrl.play_media(

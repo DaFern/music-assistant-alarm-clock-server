@@ -879,11 +879,11 @@ class QueueLoaderMixin(_PlayerQueuesBase):
         queue_data = self._queue_data[queue_id]
         mode = self._autoplay.resolve_mode(queue_id)
         owner_id = queue_data.userid
+        if mode == AutoplayMode.SIMILAR_ARTISTS:
+            await self._fill_autoplay_similar_artist(queue_id)
+            return
         owner = get_current_user()
         policy = self._autoplay.source_filters(owner.username) if owner else SourceFilters()
-        if mode == AutoplayMode.SIMILAR_ARTISTS:
-            await self._fill_autoplay_similar_artist(queue_id, policy)
-            return
         if not queue_data.enqueued_media_items:
             # the music refill needs what the user enqueued as its seed
             return
@@ -953,9 +953,11 @@ class QueueLoaderMixin(_PlayerQueuesBase):
             return
         await self._append_autoplay_items(queue_id, queue_items)
 
-    async def _fill_autoplay_similar_artist(self, queue_id: str, policy: SourceFilters) -> None:
+    async def _fill_autoplay_similar_artist(self, queue_id: str) -> None:
         """Append a similar artist's tracks, picked the same way as playing that artist."""
         queue_data = self._queue_data[queue_id]
+        owner = get_current_user()
+        policy = self._autoplay.source_filters(owner.username) if owner else SourceFilters()
         queue = queue_data.queue
         queue_items: list[QueueItem] = []
         try:
@@ -1037,9 +1039,9 @@ class QueueLoaderMixin(_PlayerQueuesBase):
         """Commit the queue, playback profile and container history in that order."""
         if (data := self._queue_data.get(queue_id)) is None:
             raise PlayerUnavailableError(f"Queue {queue_id} is not available")
-        materialized = getattr(self._managed_pool, "_materialized", None)
+        materialized = getattr(getattr(self, "_managed_pool", None), "_materialized", None)
         before = deepcopy(materialized.get(queue_id)) if isinstance(materialized, dict) else None
-        credits: list[MediaItemType] = []
+        container_credits: list[MediaItemType] = []
         try:
             with queue_transaction(data):
                 await self._resolve_and_enqueue_media(
@@ -1052,7 +1054,7 @@ class QueueLoaderMixin(_PlayerQueuesBase):
                     sort_direction,
                     shuffle,
                     start_position,
-                    credits=credits,
+                    container_credits=container_credits,
                 )
         except BaseException:
             if isinstance(materialized, dict) and self._queue_data.get(queue_id) is data:
@@ -1064,7 +1066,7 @@ class QueueLoaderMixin(_PlayerQueuesBase):
         finally:
             data.profile_committing = False
         with request_priority(RequestPriority.LOW):
-            for container in credits:
+            for container in container_credits:
                 self.mass.create_task(
                     self.mass.music.mark_item_played(
                         container, userid=data.userid, queue_id=queue_id, user_initiated=True
@@ -1083,7 +1085,7 @@ class QueueLoaderMixin(_PlayerQueuesBase):
         shuffle: bool | None = None,
         start_position: float | None = None,
         *,
-        credits: list[MediaItemType],
+        container_credits: list[MediaItemType],
     ) -> None:
         """
         Play media under the player's playback lock, without checking the caller's permissions.
@@ -1200,7 +1202,7 @@ class QueueLoaderMixin(_PlayerQueuesBase):
                         )
 
                     if not profile_settled:
-                        if queue_data.items and option in (
+                        if not self._starts_afresh(queue_data, option) and option in (
                             QueueOption.ADD,
                             QueueOption.NEXT,
                             QueueOption.REPLACE_NEXT,
@@ -1212,27 +1214,34 @@ class QueueLoaderMixin(_PlayerQueuesBase):
                             if playback_userid is None:
                                 playback_user = None
                             elif not requester or requester.user_id != playback_userid:
-                                playback_user = await self.mass.webserver.auth.get_user(
-                                    playback_userid
-                                )
-                                if playback_user is None:
-                                    raise InsufficientPermissions("Playback library unavailable")
+                                playback_user = await self._require_queue_owner(playback_userid)
                         allowed = common_providers(requester, playback_user)
-                        for user in (requester, playback_user):
-                            visible = visible_music_sources(self.mass, user)
-                            if visible is not None:
-                                allowed = (
-                                    set(visible)
-                                    if allowed is None
-                                    else allowed.intersection(visible)
+                        # A single listener's native source policy also understands plugins,
+                        # deferred external tracks and substitute accounts. A shared profile
+                        # additionally requires a common concrete source for both listeners.
+                        if playback_user is not requester:
+                            for user in (requester, playback_user):
+                                visible = visible_music_sources(self.mass, user)
+                                if visible is not None:
+                                    allowed = (
+                                        set(visible)
+                                        if allowed is None
+                                        else allowed.intersection(visible)
+                                    )
+                            if allowed is not None:
+                                allowed.update(
+                                    provider.instance_id
+                                    for provider in self.mass.providers
+                                    if provider.type == ProviderType.PLUGIN
                                 )
                         profile_settled = True
+                    if playback_user is not requester:
+                        self.mass.music.check_item_playable_for_user(media_item, playback_user)
                     if allowed is not None and media_item.uri:
                         uri = await catalogue_uri(self.mass, media_item.uri, allowed)
                         media_item = await self._resolve_play_media_entry(uri, requester)
-                    media_item = require_catalogue_access(media_item, allowed)
-                    if playback_user is not requester:
                         self.mass.music.check_item_playable_for_user(media_item, playback_user)
+                    media_item = require_catalogue_access(media_item, allowed)
 
                     # the user picked this to play next, so it is inserted literally: a track on
                     # any queue, and any finite item on a dynamic queue
@@ -1249,8 +1258,7 @@ class QueueLoaderMixin(_PlayerQueuesBase):
                         and queue_data.userid != (requester.user_id if requester else None)
                         and not self._starts_afresh(queue_data, option)
                     ):
-                        owner = await resolve_playback_user(self.mass, queue_id)
-                        self.mass.music.check_item_playable_for_user(media_item, owner)
+                        owner = playback_user
                         if is_dynamic_source(media_item):
                             # a dynamic source can rest on more than its own provider (a radio
                             # on its seed), so the owner must be able to fetch it as well
@@ -1352,7 +1360,7 @@ class QueueLoaderMixin(_PlayerQueuesBase):
                         # a dynamic playlist/station supplies its own tracks on demand; just mark it
                         # played. The queue goes dynamic below and the bounded pool seeds its batch from
                         # all sources, so there is no need to fetch a batch here.
-                        credits.append(media_item)
+                        container_credits.append(media_item)
                     elif already_dynamic and not plays_next:
                         # feed the already-active pool: keep the finite item as a (materialized) source
                         if not isinstance(media_item, BrowseFolder):
@@ -1398,13 +1406,9 @@ class QueueLoaderMixin(_PlayerQueuesBase):
                             artist_tracks=artist_tracks.tracks if artist_tracks else None,
                             played_copy=played_copy,
                             start_position=start_position,
-                            deferred_credits=credits,
+                            deferred_credits=container_credits,
                         )
-                        if allowed is not None:
-                            resolved_items = [
-                                replace(entry, item=require_catalogue_access(entry.item, allowed))
-                                for entry in resolved_items
-                            ]
+                        resolved_items = _checked_items(resolved_items, allowed)
                         media_items += resolved_items
                         if finite_parent is not None and resolved_items:
                             # record the finite parent as a source (kept for a later dynamic
@@ -1418,6 +1422,8 @@ class QueueLoaderMixin(_PlayerQueuesBase):
                     # the item is playable, its source is busy: the play is refused as a whole
                     raise
                 except MusicAssistantError as err:
+                    if getattr(err, "translation_key", None) == "media_not_available_for_user":
+                        raise
                     self.logger.warning("Skipping %s: %s", item, err)
                     last_item_error = err
 
@@ -1465,13 +1471,8 @@ class QueueLoaderMixin(_PlayerQueuesBase):
                 # playlists as DYNAMIC seed(s). A queue that already was dynamic keeps its
                 # upcoming items and only gets the share of the added sources mixed in. A
                 # play-next insert changes no source, so it leaves the tail untouched.
-                owner = (
-                    playback_user
-                    if queue_data.userid == playback_userid
-                    else await resolve_playback_user(self.mass, queue_id)
-                )
                 # the pool is built for the queue's owner, who may not be the one adding
-                with user_auth_context(playback_user_or_stand_in(owner)):
+                with user_auth_context(playback_user_or_stand_in(playback_user)):
                     if already_dynamic:
                         await self._blend_into_tail(queue_id, added_sources, allowed=allowed)
                     else:
@@ -1509,6 +1510,12 @@ class QueueLoaderMixin(_PlayerQueuesBase):
             pin_first=start_item is not None,
             requested_shuffle=shuffle,
         )
+
+    async def _require_queue_owner(self, userid: str) -> User:
+        """Reject additions when the previous owner no longer exists."""
+        if (owner := await self.mass.webserver.auth.get_user(userid)) is None:
+            raise InsufficientPermissions("Playback library unavailable")
+        return owner
 
     async def _resolve_play_media_entry(
         self, entry: MediaItemType | ItemMapping | str, user: User | None
@@ -1677,14 +1684,12 @@ class QueueLoaderMixin(_PlayerQueuesBase):
         self._set_transitioning(queue_id, True)
         play_action = ExitStack()
         try:
-            pool_tracks = await self._fill_rebuilt_pool(
-                queue_id, queue_data.items[:insert_at] + picks, start_playing
+            pool_tracks = _checked_items(
+                await self._fill_rebuilt_pool(
+                    queue_id, queue_data.items[:insert_at] + picks, start_playing
+                ),
+                allowed,
             )
-            if allowed is not None:
-                pool_tracks = [
-                    replace(entry, item=require_catalogue_access(entry.item, allowed))
-                    for entry in pool_tracks
-                ]
             if option != QueueOption.REPLACE:
                 # the player may have moved on into the old tail during the fetch: what it holds,
                 # or has asked for and not received audio of yet, stays, so the pool goes in behind
@@ -1796,12 +1801,7 @@ class QueueLoaderMixin(_PlayerQueuesBase):
         # refill that hands out the same tracks
         self._set_transitioning(queue_id, True)
         try:
-            tracks = await self._managed_pool.blend(queue_id, sources)
-            if allowed is not None:
-                tracks = [
-                    replace(entry, item=require_catalogue_access(entry.item, allowed))
-                    for entry in tracks
-                ]
+            tracks = _checked_items(await self._managed_pool.blend(queue_id, sources), allowed)
             queue_items = _mixed_in_items(queue_id, tracks, queue_data.userid)
             if not queue_items:
                 return
@@ -2024,6 +2024,13 @@ class QueueLoaderMixin(_PlayerQueuesBase):
                     "Plugin %s failed to prepare the start of queue %s", plugin.name, queue_id
                 )
         await self.play_index(queue_id, start_index)
+
+
+def _checked_items(items: list[ResolvedItem], allowed: set[str] | None) -> list[ResolvedItem]:
+    """Constrain resolved copies to sources shared by the requester and queue owner."""
+    if allowed is None:
+        return items
+    return [replace(entry, item=require_catalogue_access(entry.item, allowed)) for entry in items]
 
 
 def _mixed_in_items(

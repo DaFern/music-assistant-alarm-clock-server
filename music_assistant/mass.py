@@ -1323,9 +1323,9 @@ class MusicAssistant:
         # Hold this instance's lock through unload, initialization and registration.
         lock = self._provider_load_locks.setdefault(conf.instance_id, asyncio.Lock())
         async with lock:
-            await self._load_provider_locked(conf)
+            await self._load_provider_locked(conf, auto_setup=auto_setup)
 
-    async def _load_provider_locked(self, conf: ProviderConfig) -> None:
+    async def _load_provider_locked(self, conf: ProviderConfig, *, auto_setup: bool) -> None:
         """Load a provider while holding its instance load lock."""
         # if provider is already loaded, stop and unload it first
         await self.unload_provider(conf.instance_id)

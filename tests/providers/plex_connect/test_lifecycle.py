@@ -284,21 +284,21 @@ async def test_same_provider_loads_are_serialized() -> None:
     release = asyncio.Event()
     calls = []
 
-    async def load(_conf: Any) -> None:
-        calls.append("load")
+    async def load(_conf: Any, *, auto_setup: bool) -> None:
+        calls.append(auto_setup)
         entered.set()
         await release.wait()
 
     config = MagicMock(instance_id="offline-provider")
     with patch.object(mass, "_load_provider_locked", side_effect=load):
-        first = asyncio.create_task(mass._load_provider(config))
+        first = asyncio.create_task(mass._load_provider(config, auto_setup=True))
         await entered.wait()
         second = asyncio.create_task(mass._load_provider(config))
         await asyncio.sleep(0)
-        assert calls == ["load"]
+        assert calls == [True]
         release.set()
         await asyncio.gather(first, second)
-    assert len(calls) == 2
+    assert calls == [True, False]
 
 
 async def test_different_provider_loads_remain_parallel() -> None:
@@ -308,7 +308,8 @@ async def test_different_provider_loads_remain_parallel() -> None:
     entered = set()
     both = asyncio.Event()
 
-    async def load(conf: Any) -> None:
+    async def load(conf: Any, *, auto_setup: bool) -> None:
+        assert not auto_setup
         entered.add(conf.instance_id)
         if len(entered) == 2:
             both.set()
@@ -339,7 +340,7 @@ async def test_cancelled_load_releases_its_instance_lock() -> None:
             raise AssertionError("Cancellation must propagate")
     with patch.object(mass, "_load_provider_locked", new_callable=AsyncMock) as load:
         await asyncio.wait_for(mass._load_provider(config), timeout=2)
-    load.assert_awaited_once_with(config)
+    load.assert_awaited_once_with(config, auto_setup=False)
 
 
 async def test_http_stop_waits_for_start_before_cleaning_runner() -> None:
@@ -453,4 +454,4 @@ async def test_failed_load_releases_its_instance_lock() -> None:
             raise AssertionError("Load failure must propagate")
     with patch.object(mass, "_load_provider_locked", new_callable=AsyncMock) as load:
         await asyncio.wait_for(mass._load_provider(config), timeout=2)
-    load.assert_awaited_once_with(config)
+    load.assert_awaited_once_with(config, auto_setup=False)

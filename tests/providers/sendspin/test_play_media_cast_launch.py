@@ -18,7 +18,7 @@ from unittest.mock import AsyncMock, Mock, PropertyMock, patch
 
 import pytest
 from aiosendspin.models.types import PlaybackStateType
-from music_assistant_models.enums import MediaType
+from music_assistant_models.enums import MediaType, PlaybackState
 from music_assistant_models.errors import PlayerCommandFailed
 from music_assistant_models.player import PlayerMedia
 
@@ -35,7 +35,7 @@ def _player(ready: asyncio.Future[None]) -> tuple[SendspinPlayer, Mock, Mock, li
     """
     calls: list[str] = []
     player = object.__new__(SendspinPlayer)
-    player._player_id = "p1"
+    player._protocol_id = "p1"
     player.logger = Mock()
 
     async def cancel(_reason: str, *, keep_stream: bool = False) -> None:
@@ -68,9 +68,12 @@ def _player(ready: asyncio.Future[None]) -> tuple[SendspinPlayer, Mock, Mock, li
     manager.bridges = bridges
     manager.get_bridge_by_client_id = bridges.get
     player._get_cast_bridge_manager = Mock(return_value=manager)  # type: ignore[method-assign]
-    player._state = SimpleNamespace(current_media=None)  # type: ignore[assignment]
+    player._player = SimpleNamespace(  # type: ignore[assignment]
+        current_media=None, playback_state=PlaybackState.IDLE
+    )
     player._attr_current_media = None
     player.update_state = Mock()  # type: ignore[method-assign,misc]
+    player.refresh_group_name = Mock()  # type: ignore[method-assign]
     player.mass = Mock(create_task=Mock(side_effect=lambda coro, **_kwargs: coro.close()))
     return player, session, bridge, calls
 
@@ -116,9 +119,6 @@ def _media() -> PlayerMedia:
 async def _play_media(player: SendspinPlayer) -> None:
     with (
         patch.object(SendspinPlayer, "synced_to", new_callable=PropertyMock, return_value=None),
-        patch.object(
-            SendspinPlayer, "protocol_parent_id", new_callable=PropertyMock, return_value=None
-        ),
         patch.object(SendspinPlayer, "display_name", new_callable=PropertyMock, return_value="P"),
         patch.object(
             SendspinPlayer, "translation_owner", new_callable=PropertyMock, return_value="sendspin"
@@ -175,6 +175,27 @@ async def test_failed_launch_never_starts_the_stream() -> None:
     # the playback being replaced is ended, not kept for a successor that never comes
     assert calls == ["refresh", "reset", "cancel", "launch", "cancel"]
     session.cancel.assert_awaited_with("cast app readiness failed")
+
+
+async def test_failed_launch_that_withdraws_the_output_still_fails_the_command() -> None:
+    """A refused launch fails the command even when withdrawing the output regrouped the player."""
+    ready: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+    player, session, _, _ = _player(ready)
+
+    call = asyncio.create_task(_play_media(player))
+    for _ in range(5):
+        await asyncio.sleep(0)
+    ready.set_exception(PlayerCommandFailed("the Cast receiver refused the launch"))
+    # removing the bridge moves the client to a group of its own before play_media resumes
+    with patch.object(
+        SendspinPlayer, "_controller_role", new_callable=PropertyMock, return_value=None
+    ):
+        SendspinPlayer._on_group_changed(player, Mock(playback_state=PlaybackStateType.STOPPED))
+
+    with pytest.raises(PlayerCommandFailed, match="refused the launch"):
+        await call
+
+    session.start.assert_not_awaited()
 
 
 async def test_new_media_is_set_only_after_the_status_refresh() -> None:
@@ -291,7 +312,7 @@ async def test_regrouping_during_the_launch_does_not_start_playback() -> None:
     with patch.object(
         SendspinPlayer, "_controller_role", new_callable=PropertyMock, return_value=None
     ):
-        SendspinPlayer._on_group_changed(player, Mock(state=PlaybackStateType.STOPPED))
+        SendspinPlayer._on_group_changed(player, Mock(playback_state=PlaybackStateType.STOPPED))
     await call
 
     session.start.assert_not_awaited()

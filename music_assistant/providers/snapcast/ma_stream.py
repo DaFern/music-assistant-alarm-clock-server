@@ -16,7 +16,7 @@ import random
 import time
 import urllib.parse
 from contextlib import aclosing, suppress
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING
 
 from music_assistant_models.enums import ContentType
 from music_assistant_models.media_items import AudioFormat
@@ -25,6 +25,7 @@ from music_assistant.controllers.streams.audio_processing import (
     AudioOutputPlan,
     get_media_session_id,
 )
+from music_assistant.helpers.audio import resolve_output_player_ids
 from music_assistant.helpers.buffered_generator import buffered
 from music_assistant.helpers.ffmpeg import FFMpeg
 from music_assistant.providers.snapcast.socket_server import SnapcastSocketServer
@@ -568,15 +569,16 @@ class SnapcastMAStream:
         session_id = get_media_session_id(self.media)
         if self._output_plan is None or queue_id is None or session_id is None:
             return
-        player_ids = set(self._output_plan.output_details.player_ids)
+        protocol_ids: set[str] = set()
         if self.snap_stream:
             for group in self._provider._snapserver.groups:
                 if group.stream != self.snap_stream.identifier:
                     continue
                 for client_id in group.clients:
-                    if player_id := self._provider._get_ma_id(client_id):
-                        player_ids.add(player_id)
-        for player_id in player_ids:
+                    if protocol_id := self._provider._get_ma_id(client_id):
+                        protocol_ids.add(protocol_id)
+        player_ids = set(self._output_plan.output_details.player_ids)
+        for player_id in player_ids | resolve_output_player_ids(self._mass, protocol_ids):
             self._mass.streams.audio_processing.update_output(
                 player_id,
                 self._output_plan,
@@ -644,7 +646,7 @@ class SnapcastMAStream:
             found within 20 attempts (extremely rare; the range has 201 values).
         """
         for _ in range(20):
-            port = random.randint(4953, 4953 + 200)
+            port = random.randint(4953, 4953 + 200)  # noqa: S311 - port pick
             if port not in used:
                 return port
         return None
@@ -755,7 +757,7 @@ class SnapcastMAStream:
         for snap_group in self._provider._snapserver.groups:
             if snap_group.stream != self.snap_stream.identifier:
                 continue
-            self._logger.debug(f"Set stream of group {snap_group.name} to default.")
+            self._logger.debug("Set stream of group %s to default.", snap_group.name)
             await snap_group.set_stream("default")
 
         with suppress(KeyError, AttributeError):
@@ -776,7 +778,7 @@ class SnapcastMAStream:
         uri = self.snap_stream._stream.get("uri", {})
         uri_host = uri.get("host", "")
         stream_path = self.snap_stream.path or f"tcp://{uri_host}"
-        return stream_path.replace("0.0.0.0", self._provider._snapcast_server_host)
+        return stream_path.replace("0.0.0.0", self._provider._snapcast_server_host)  # noqa: S104 - string replace, not a bind
 
     def _snap_on_stream_update(self, stream: SnapstreamProto | None = None) -> None:
         """Handle Snapcast stream updates and trigger group member refresh."""
@@ -806,8 +808,8 @@ class SnapcastMAStream:
             mass=self._mass,
             queue_id=self._cntrl_queue_id,
             socket_path=socket_path,
-            streamserver_ip=str(self._mass.streams.publish_ip),
-            streamserver_port=cast("int", self._mass.streams.publish_port),
+            streamserver_ip=self._mass.streams.publish_ip,
+            streamserver_port=self._mass.streams.publish_port,
         )
         await socket_server.start()
         self._socket_server = socket_server
@@ -828,6 +830,4 @@ class SnapcastMAStream:
 
     def _get_playback_delay(self) -> float:
         """Return the delay in seconds between streaming start and playback at the clients."""
-        if self._provider._use_builtin_server:
-            return self._provider._snapcast_server_buffer_size / 1000.0
-        return 0.0
+        return self._provider._snapcast_server_buffer_size / 1000.0

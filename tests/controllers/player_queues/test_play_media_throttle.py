@@ -4,13 +4,14 @@ from __future__ import annotations
 
 from unittest.mock import AsyncMock, MagicMock, Mock
 
-from music_assistant_models.enums import QueueOption
+from music_assistant_models.enums import PlayerType, QueueOption
 from music_assistant_models.media_items import Artist, ProviderMapping, Track
 from music_assistant_models.player_queue import PlayerQueue
 
 from music_assistant.controllers.player_queues import PlayerQueuesController
+from music_assistant.controllers.player_queues.media_resolver import ResolvedItem
 from music_assistant.controllers.player_queues.state import PlayerQueueData
-from music_assistant.helpers.throttle_retry import BYPASS_THROTTLER
+from music_assistant.helpers.throttle_retry import _skips_rate_limit_waits
 
 
 async def test_resolving_the_media_to_play_is_throttled() -> None:
@@ -29,14 +30,16 @@ async def test_resolving_the_media_to_play_is_throttled() -> None:
     bypassed: list[bool] = []
 
     def record_bypass[T](result: T) -> T:
-        bypassed.append(BYPASS_THROTTLER.get())
+        bypassed.append(_skips_rate_limit_waits())
         return result
 
     ctrl = PlayerQueuesController.__new__(PlayerQueuesController)
     ctrl.logger = Mock()
-    ctrl.mass = Mock()
-    ctrl.mass.music.get_item_by_uri = AsyncMock(side_effect=lambda *_: record_bypass(artist))
-    ctrl.mass.players.get_player = Mock(return_value=Mock(extra_data={}))
+    ctrl.mass = MagicMock()
+    ctrl.mass.music.get_item_by_uri = AsyncMock(side_effect=lambda *_, **__: record_bypass(artist))
+    ctrl.mass.players.get_player = Mock(
+        return_value=Mock(extra_data={}, offline_by_power_control=False, type=PlayerType.PLAYER)
+    )
     lock_cm = MagicMock()
     lock_cm.__aenter__ = AsyncMock(return_value=None)
     lock_cm.__aexit__ = AsyncMock(return_value=None)
@@ -51,13 +54,15 @@ async def test_resolving_the_media_to_play_is_throttled() -> None:
     ctrl._managed_pool = Mock()
     ctrl._managed_pool._materialized = {}
     ctrl._media_resolver._resolve_media_items = AsyncMock(
-        side_effect=lambda *_, **__: record_bypass([track])
+        side_effect=lambda *_, **__: record_bypass([ResolvedItem(track)])
     )
     queue = PlayerQueue(queue_id="q1", active=True, display_name="Q1", available=True, items=0)
     ctrl.get = Mock(return_value=queue)  # type: ignore[method-assign]
     ctrl._queue_data = {"q1": PlayerQueueData(queue=queue)}
 
-    await ctrl._handle_play_media("q1", "spotify--abc://artist/ar1", QueueOption.PLAY)
+    await ctrl._handle_play_media(
+        "q1", "spotify--abc://artist/ar1", QueueOption.PLAY, shuffle=False
+    )
 
     assert bypassed == [False, False]
     ctrl._enqueue_with_option.assert_awaited_once()

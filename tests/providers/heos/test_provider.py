@@ -108,11 +108,10 @@ async def test_groups_follow_the_speakers_after_a_controller_reconnect() -> None
     provider.config = MagicMock()
     provider.config.get_value.return_value = 10
     provider.mass = MagicMock()
-    provider.manifest = MagicMock(domain="heos")
     provider._music_source_list = []
     provider._input_source_list = []
     protocols: list[HeosProtocol] = []
-    provider.mass.players.all_players.return_value = protocols
+    provider.mass.players.iter_protocols.side_effect = lambda _instance_id: iter(protocols)
     system_info = SimpleNamespace(preferred_hosts=[], get_ip_addresses=list)
 
     with (

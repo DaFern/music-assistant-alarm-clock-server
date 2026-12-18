@@ -1,7 +1,7 @@
 {
   "config_entries": {
     "client_id": {
-      "label": "Client ID"
+      "label": "[%key:common::config_entries::client_id::label%]"
     },
     "authorization": {
       "label": "Authorization"
@@ -22,6 +22,9 @@
       "soundcloud_feed": {
         "name": "SoundCloud Feed"
       }
+    },
+    "folder": {
+      "following": { "name": "Following" }
     }
   },
   "manifest": {

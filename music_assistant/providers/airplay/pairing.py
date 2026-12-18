@@ -25,6 +25,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 from music_assistant_models.errors import PlayerCommandFailed
 
+from music_assistant.constants import APPLICATION_NAME
 from music_assistant.helpers.process import AsyncProcess
 from music_assistant.helpers.util import format_ip_for_url
 
@@ -41,7 +42,7 @@ PAIR_PIN_START_HEADERS = {
     "User-Agent": "AirPlay/670.6.2",
     "X-Apple-HKP": "3",
     "Content-Type": "application/octet-stream",
-    "X-Apple-Client-Name": "Music Assistant",
+    "X-Apple-Client-Name": APPLICATION_NAME,
 }
 
 # HAP error tag in the binary's pair-setup stderr lines ("... error tag: 3 (backoff ...)")
@@ -182,7 +183,7 @@ class AirPlayPairing:
             if self.protocol == StreamingProtocol.AIRPLAY2:
                 return await self._finish_cli_pair_setup(pin)
             if not self._session:
-                raise PlayerCommandFailed("Pairing not started")
+                raise PlayerCommandFailed("Pairing not started")  # noqa: TRY301 - handled by except below
             return await self._finish_raop_pairing(pin)
         except PlayerCommandFailed:
             raise
@@ -216,6 +217,8 @@ class AirPlayPairing:
         args = [
             self._cli_binary,
             "--pair-setup",
+            "--client-name",
+            APPLICATION_NAME,
             "--port",
             str(self.port),
             "--dacp",
@@ -358,11 +361,11 @@ class AirPlayPairing:
         inner_hash = hashlib.sha1(f"{user_id}:{password}".encode()).digest()
         x = int.from_bytes(hashlib.sha1(salt + inner_hash).digest(), "big")
 
-        # k = H(N | PAD(g))
+        # k = H(N | PAD(g))  # noqa: ERA001
         g_padded = bytes.fromhex(RAOP_SRP_GENERATOR).rjust(n_len, b"\x00")
         k = int.from_bytes(hashlib.sha1(n_bytes + g_padded).digest(), "big")
 
-        # u = H(PAD(A) | PAD(B))
+        # u = H(PAD(A) | PAD(B))  # noqa: ERA001
         a_padded = client_public.rjust(n_len, b"\x00")
         b_padded = server_public.rjust(n_len, b"\x00")
         u = int.from_bytes(hashlib.sha1(a_padded + b_padded).digest(), "big")

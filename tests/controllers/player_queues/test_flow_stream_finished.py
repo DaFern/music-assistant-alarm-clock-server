@@ -22,7 +22,7 @@ from music_assistant.controllers.player_queues.state import PlayerQueueData
 if TYPE_CHECKING:
     from music_assistant_models.player_queue import PlayerQueue
 
-    from music_assistant.models.player import Player
+    from music_assistant.models.player_protocol import PlayerProtocol
 
 
 def _fake_controller(queue: MagicMock) -> MagicMock:
@@ -34,7 +34,7 @@ def _fake_controller(queue: MagicMock) -> MagicMock:
 
     fake = MagicMock()
     data = PlayerQueueData(queue=cast("PlayerQueue", queue))
-    # session_id is server-side state on the record now, not on the wire queue
+    # session_id is server-side state on the record, not on the wire queue
     data.session_id = queue.session_id
     fake._queue_data = {queue.queue_id: data}
     fake.get = MagicMock(
@@ -161,9 +161,9 @@ def _streamed_session(state: PlaybackState = PlaybackState.PLAYING) -> MagicMock
 def _played_out(
     fake: MagicMock, elapsed: float | None, queue_id: str = "q", session_id: str = "sess-1"
 ) -> bool:
-    player = SimpleNamespace(state=SimpleNamespace(corrected_elapsed_time=elapsed))
+    protocol = SimpleNamespace(corrected_elapsed_time=elapsed)
     return PlayerQueuesController.flow_stream_played_out(
-        cast("PlayerQueuesController", fake), queue_id, session_id, cast("Player", player)
+        cast("PlayerQueuesController", fake), queue_id, session_id, cast("PlayerProtocol", protocol)
     )
 
 
@@ -230,7 +230,7 @@ async def test_queue_resumes_items_added_while_a_long_buffer_plays_out() -> None
     PlayerQueuesController.queue_buffer_completed(
         cast("PlayerQueuesController", fake), "q", queue_exhausted=True
     )
-    with patch("music_assistant.controllers.player_queues.controller.asyncio.sleep", _sleep):
+    with patch("music_assistant.controllers.player_queues.stream_end.asyncio.sleep", _sleep):
         await scheduled[0]
 
     fake.play_index.assert_awaited_once_with("q", 1)

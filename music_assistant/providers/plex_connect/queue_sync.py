@@ -13,9 +13,7 @@ from typing import TYPE_CHECKING, Any
 from music_assistant_models.enums import PlaybackState, QueueOption
 from plexapi.playqueue import PlayQueue
 
-from music_assistant.controllers.player_queues.helpers import committed_index
-
-from .parsing import plex_item_fields, plex_key_for_item
+from .parsing import PLEX_FETCH_ERRORS, plex_item_fields, plex_key_for_item
 
 if TYPE_CHECKING:
     from music_assistant_models.event import MassEvent
@@ -137,7 +135,7 @@ class QueueSyncMixin:
                     try:
                         track = await self.provider.get_track(track_key)
                         return plex_idx, track, play_queue_item_id
-                    except Exception as e:
+                    except PLEX_FETCH_ERRORS as e:
                         LOGGER.debug(f"Could not fetch track {track_key}: {e}")
                 return plex_idx, None, None
 
@@ -205,7 +203,7 @@ class QueueSyncMixin:
                     all_tracks.append(track)
                     if play_queue_item_id:
                         self.play_queue_item_ids[len(all_tracks) - 1] = play_queue_item_id
-                except Exception as e:
+                except PLEX_FETCH_ERRORS as e:
                     LOGGER.debug(f"Could not fetch track {track_key}: {e}")
                     continue
 
@@ -277,7 +275,8 @@ class QueueSyncMixin:
             queue is not None
             and queue.state in (PlaybackState.PLAYING, PlaybackState.PAUSED)
             and queue.index_in_buffer is not None
-            and (boundary_index := committed_index(queue)) is not None
+            and (boundary_index := self.provider.mass.player_queues.committed_index(player_id))
+            is not None
         ):
             return boundary_index
         return current_index
@@ -321,7 +320,7 @@ class QueueSyncMixin:
                     remaining_tracks.append(track)
                     if play_queue_item_id:
                         new_item_mappings[base_index + len(remaining_tracks)] = play_queue_item_id
-                except Exception as e:
+                except PLEX_FETCH_ERRORS as e:
                     LOGGER.debug(f"Could not fetch track {track_key}: {e}")
                     continue
 

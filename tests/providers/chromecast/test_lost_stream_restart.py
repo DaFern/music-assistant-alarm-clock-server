@@ -73,7 +73,7 @@ def test_a_group_member_leaves_the_restart_to_its_group() -> None:
     group = MagicMock(spec=ChromecastPlayer)
     group.cc = MagicMock()
     group.cc.media_controller.status = _error_status()
-    fake.mass.players.get_player.return_value = group
+    fake.mass.players.get_protocol.return_value = group
 
     fake._handle_media_status(_error_status())
 

@@ -15,6 +15,7 @@ from music_assistant_models.media_items import ProviderMapping
 
 from music_assistant.constants import ATTR_PLAY_ACTION_IN_PROGRESS
 from music_assistant.controllers.music.recency import RecencySnapshot
+from music_assistant.controllers.player_queues.media_resolver import ResolvedItem
 from music_assistant.controllers.player_queues.playback_profile import (
     catalogue_context,
     catalogue_uri,
@@ -204,7 +205,9 @@ async def test_a_restricted_expanded_member_rolls_back_the_whole_request() -> No
     restricted = _track("restricted")
     restricted.provider = "forbidden"
     ctrl.mass.music.get_item_by_uri = AsyncMock(return_value=source)
-    ctrl._media_resolver._resolve_media_items = AsyncMock(return_value=[source, restricted])
+    ctrl._media_resolver._resolve_media_items = AsyncMock(
+        return_value=[ResolvedItem(source), ResolvedItem(restricted)]
+    )
     before = ctrl._queue_data["q1"].to_cache()
     with (
         patch(f"{LOADER}.get_current_user", return_value=requester),
@@ -438,7 +441,7 @@ async def test_dynamic_pool_resolution_failure_keeps_queue_and_owner() -> None:
     before = data.to_cache()
     existing = list(data.items)
     ctrl.mass.webserver.auth.get_user = AsyncMock(return_value=_user("A"))
-    ctrl._managed_pool.fill = AsyncMock(side_effect=RuntimeError("provider failed"))
+    ctrl._managed_pool.blend = AsyncMock(side_effect=RuntimeError("provider failed"))
     with patch(f"{LOADER}.get_current_user", return_value=_user("B")), pytest.raises(RuntimeError):
         await ctrl._handle_play_media("q1", _dynamic_track("wish"), QueueOption.ADD)
     assert data.items == existing

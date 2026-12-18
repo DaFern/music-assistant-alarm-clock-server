@@ -139,14 +139,14 @@ async def test_abandoned_login_stops_polling(monkeypatch: pytest.MonkeyPatch) ->
 
 
 async def test_failed_finish_shows_the_translated_error(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A failed provider creation returns to the form with the error's translation key."""
+    """A failed provider creation returns to the form with the error itself, so it is translated."""
     session, finish, form = _make_session(monkeypatch, [False, False])
-    error = SetupFlowError("Loading failed", translation_key="setup_failed")
+    error = SetupFlowError("Loading failed", translation_key="setup_failed", translation_args=["x"])
     finish.side_effect = [error, {"instance_id": "ard_audiothek--test"}]
 
     await ard_flow.run_setup(session)
 
-    assert form.call_args.kwargs["errors"] == {"base": "setup_failed"}
+    assert form.call_args.kwargs["errors"] == {"base": error}
     assert finish.await_count == 2
 
 
@@ -157,7 +157,9 @@ async def test_failed_login_shows_the_form_again(monkeypatch: pytest.MonkeyPatch
 
     await ard_flow.run_setup(session)
 
-    assert form.call_args.kwargs["errors"] == {"base": "login_failed"}
+    error = form.call_args.kwargs["errors"]["base"]
+    assert isinstance(error, SetupFlowError)
+    assert error.translation_key == "login_failed"
     assert finish.call_args.args[1] == dict.fromkeys(ACCOUNT_KEYS)
 
 

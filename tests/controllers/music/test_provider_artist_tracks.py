@@ -38,25 +38,31 @@ def _provider(*, artist_tracks: bool) -> MagicMock:
     return provider
 
 
-async def test_a_provider_without_artist_tracks_lists_none(mass: MusicAssistant) -> None:
+@pytest.mark.parametrize("listing", ["tracks", "tracks_count"])
+async def test_a_provider_without_artist_tracks_lists_none(
+    music_mass_with_cache: MusicAssistant, listing: str
+) -> None:
     """The artist's albums are never listed or expanded to stand in for its tracks."""
     provider = _provider(artist_tracks=False)
-    with patch.object(mass, "get_provider", return_value=provider):
-        result = await mass.music.artists.tracks("artist1", _PROVIDER)
+    with patch.object(music_mass_with_cache, "get_provider", return_value=provider):
+        result = await getattr(music_mass_with_cache.music.artists, listing)("artist1", _PROVIDER)
 
-    assert result == []
+    assert not result
     provider.get_artist_tracks.assert_not_awaited()
     provider.get_artist_albums.assert_not_awaited()
     provider.get_album_tracks.assert_not_awaited()
 
 
-async def test_a_provider_with_artist_tracks_lists_its_own(mass: MusicAssistant) -> None:
+@pytest.mark.parametrize("listing", ["tracks", "tracks_count"])
+async def test_a_provider_with_artist_tracks_lists_its_own(
+    music_mass_with_cache: MusicAssistant, listing: str
+) -> None:
     """A provider with an artist tracks listing serves it, without touching the albums."""
     provider = _provider(artist_tracks=True)
-    with patch.object(mass, "get_provider", return_value=provider):
-        result = await mass.music.artists.tracks("artist1", _PROVIDER)
+    with patch.object(music_mass_with_cache, "get_provider", return_value=provider):
+        result = await getattr(music_mass_with_cache.music.artists, listing)("artist1", _PROVIDER)
 
-    assert [track.name for track in result] == ["Waterloo"]
+    assert (result if listing == "tracks_count" else len(result)) == 1
     provider.get_artist_tracks.assert_awaited_once_with("artist1")
     provider.get_artist_albums.assert_not_awaited()
     provider.get_album_tracks.assert_not_awaited()

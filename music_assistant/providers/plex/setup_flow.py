@@ -32,6 +32,7 @@ from .helpers import (
     LIBRARY_TYPE_MUSIC,
     LIBRARY_TYPE_PODCASTS,
     PlexServerAccessError,
+    configure_plex_identity,
     discover_local_servers,
     get_section_info,
 )
@@ -72,7 +73,7 @@ async def run_setup(session: SetupSession) -> None:
     token = await _authenticate(session)
     identity = await _select_profile(session, token, setup_data)
     token = str(identity[CONF_AUTH_TOKEN])
-    errors: dict[str, str] | None = None
+    errors: dict[str, str | SetupFlowError] | None = None
     while True:
         if errors is not None:
             # a previous attempt failed: let the user correct the server details
@@ -127,7 +128,7 @@ async def run_setup(session: SetupSession) -> None:
             )
             return
         except SetupFlowError as err:
-            errors = {"base": err.translation_key or str(err)}
+            errors = {"base": err}
 
 
 async def _discover_servers(session: SetupSession) -> tuple[str | None, int | None]:
@@ -139,7 +140,7 @@ async def _discover_servers(session: SetupSession) -> tuple[str | None, int | No
             text="discovering_servers",
             expires_in=15,
         )
-    except Exception:
+    except Exception:  # noqa: BLE001 - best-effort prefill
         # discovery is only a convenience prefill; never let it break the flow
         return None, None
 
@@ -148,7 +149,7 @@ async def _collect_server(
     session: SetupSession,
     setup_data: dict[str, ConfigValueType],
     discovered: tuple[str | None, int | None],
-    errors: dict[str, str] | None = None,
+    errors: dict[str, str | SetupFlowError] | None = None,
 ) -> dict[str, ConfigValueType]:
     """Show the server-details form and return the collected connection settings."""
     ip_default = setup_data.get(CONF_LOCAL_SERVER_IP) or discovered[0]
@@ -217,7 +218,8 @@ async def _authenticate(session: SetupSession) -> str:
     )["auth_method"]
     if method == AUTH_METHOD_LOCAL:
         return AUTH_TOKEN_UNAUTH
-    plex_auth = MyPlexPinLogin(headers={"X-Plex-Product": "Music Assistant"}, oauth=True)
+    configure_plex_identity(session.mass.server_id)
+    plex_auth = MyPlexPinLogin(oauth=True)
     await asyncio.to_thread(plex_auth._getCode)
     auth_url = plex_auth.oauthUrl(session.callback_url)
     # the callback is only a "user came back" signal; the token is fetched by polling
@@ -437,9 +439,9 @@ def _default_library_selection(
         default_library = prefilled_library
     else:
         # non-tracking libraries first (music), then alphabetically
-        default_library = sorted(available, key=lambda s: (s.is_tracking_progress, s.display_name))[
-            0
-        ].display_name
+        default_library = min(
+            available, key=lambda s: (s.is_tracking_progress, s.display_name)
+        ).display_name
     selected = next((s for s in sections if s.display_name == default_library), None)
     if selected and selected.is_tracking_progress:
         default_type = LIBRARY_TYPE_PODCASTS if has_audiobook_provider else LIBRARY_TYPE_AUDIOBOOKS

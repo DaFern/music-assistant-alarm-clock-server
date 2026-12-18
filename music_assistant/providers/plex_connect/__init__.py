@@ -20,8 +20,10 @@ from music_assistant_models.config_entries import ConfigEntry, ConfigValueOption
 from music_assistant_models.enums import ConfigEntryType, EventType, ProviderFeature
 from music_assistant_models.errors import ActionUnavailable
 
+from music_assistant.helpers.player import PlayerAvailabilityTracker, get_available_player
 from music_assistant.helpers.util import format_ip_for_url, is_port_in_use, select_free_port
 from music_assistant.models.plugin import PluginProvider
+from music_assistant.providers.plex.helpers import compute_client_id
 
 from .plextv import (
     PlexTvAuthError,
@@ -30,7 +32,6 @@ from .plextv import (
     PlexTvIdentity,
     PlexTvPinExpiredError,
     build_version,
-    compute_client_id,
 )
 from .server import PlayerRemoteInstance
 
@@ -108,6 +109,8 @@ class PlexConnectProvider(PluginProvider):
         self._stop_called: bool = False
         self._on_unload_callbacks: list[Callable[..., None]] = []
         self._instance_lock = asyncio.Lock()
+        self._instance_player_id: str | None = None
+        self._availability: PlayerAvailabilityTracker
 
     async def get_config_entries(self) -> tuple[ConfigEntry, ...]:
         """Return Config entries to configure this provider."""
@@ -159,21 +162,17 @@ class PlexConnectProvider(PluginProvider):
 
         self.logger.debug(f"Plex provider {self.plex_provider_id} is ready")
 
-        # Subscribe to player events first
+        self._availability = PlayerAvailabilityTracker(self.mass)
         self._on_unload_callbacks.append(
             self.mass.subscribe(
                 self._on_mass_player_event,
-                (EventType.PLAYER_ADDED, EventType.PLAYER_REMOVED),
-                id_filter=self.mass_player_id,
+                (EventType.PLAYER_ADDED, EventType.PLAYER_UPDATED, EventType.PLAYER_REMOVED),
             )
         )
 
         # Now try to setup the player instance
-        player = self.mass.players.get_player(self.mass_player_id)
-        if not player:
-            self.logger.info(
-                f"Player {self.mass_player_id} not found yet, waiting for PLAYER_ADDED event"
-            )
+        if get_available_player(self.mass, self._player_id) is None:
+            self.logger.info("Waiting for player %s to become available", self._player_id)
         else:
             # Setup the player instance immediately
             await self._setup_player_instance()
@@ -198,6 +197,11 @@ class PlexConnectProvider(PluginProvider):
                 self.logger.warning(
                     "Timed out removing this player from plex.tv during provider removal"
                 )
+
+    @property
+    def _player_id(self) -> str:
+        """Return the player's current ID after a merge."""
+        return self.mass.players.resolve_player_id(self.mass_player_id)
 
     def _option_entries(self) -> tuple[ConfigEntry, ...]:
         """Return the editable option entries for this instance."""
@@ -369,12 +373,12 @@ class PlexConnectProvider(PluginProvider):
 
     def _plextv_client(self) -> PlexTvClient:
         """Return a plex.tv client presenting this instance's player identity."""
-        player = self.mass.players.get_player(self.mass_player_id)
-        player_name = self.custom_player_name or (
-            player.display_name if player else "Music Assistant"
-        )
+        player = self.mass.players.get_player(self._player_id)
+        player_name = self.custom_player_name or (player.name if player else "Music Assistant")
         identity = PlexTvIdentity(
-            client_id=compute_client_id(self.plex_provider_id, self.mass_player_id),
+            client_id=compute_client_id(
+                self.plex_provider_id, self._instance_player_id or self._player_id
+            ),
             name=player_name,
             version=build_version(self.mass.version),
         )
@@ -495,23 +499,24 @@ class PlexConnectProvider(PluginProvider):
             self.logger.error("Cannot setup player instance: Plex provider not available")
             return
 
-        player = self.mass.players.get_player(self.mass_player_id)
+        player = self.mass.players.get_player(self._player_id)
         if not player:
             self.logger.warning(f"Player {self.mass_player_id} not found")
             return
 
         # Resolve the long-term port for this instance (persisted across restarts)
-        self._allocated_port = await self._resolve_port()
+        if not self._allocated_port:
+            self._allocated_port = await self._resolve_port()
         if self._is_stopping():
             return
 
         # Use custom name if provided, otherwise use player's display name
-        player_name = self.custom_player_name or player.display_name
+        player_name = self.custom_player_name or player.name
 
         # Create remote control instance
         instance = PlayerRemoteInstance(
             plex_provider=self._plex_provider,
-            ma_player_id=self.mass_player_id,
+            ma_player_id=player.player_id,
             player_name=player_name,
             port=self._allocated_port,
             device_class=self.device_class,
@@ -524,6 +529,7 @@ class PlexConnectProvider(PluginProvider):
                 await instance.stop()
                 return
             self._player_instance = instance
+            self._instance_player_id = player.player_id
             self.logger.info(
                 f"Plex Connect ready: '{player_name}' is now available in Plex apps "
                 f"on port {self._allocated_port}"
@@ -553,21 +559,33 @@ class PlexConnectProvider(PluginProvider):
             if instance:
                 await instance.stop()
 
+    async def _restart_player_instance(self) -> None:
+        """Follow a player merge through the guarded instance lifecycle."""
+        await self._teardown_player_instance()
+        if not self._is_stopping() and get_available_player(self.mass, self._player_id):
+            await self._setup_player_instance()
+
     def _on_mass_player_event(self, event: MassEvent) -> None:
         """
         Handle player added/removed events.
 
         :param event: The event that occurred.
         """
-        if self._is_stopping() or event.object_id != self.mass_player_id:
+        if self._is_stopping():
             return
-
+        player_id = self._player_id
+        if event.object_id not in (self.mass_player_id, player_id, self._instance_player_id):
+            return
+        came_available = self._availability.became_available(event)
         if event.event == EventType.PLAYER_REMOVED:
+            if event.object_id != player_id:
+                self.mass.create_task(self._restart_player_instance())
+                return
             # Player was removed - stop the instance
             self.logger.info(f"Player {self.mass_player_id} removed, stopping Plex Connect")
             self.mass.create_task(self._teardown_player_instance())
 
-        elif event.event == EventType.PLAYER_ADDED:
+        elif came_available:
             # Player was added - start the instance (if not already running)
             if not self._player_instance:
                 self.logger.info(f"Player {self.mass_player_id} added, starting Plex Connect")

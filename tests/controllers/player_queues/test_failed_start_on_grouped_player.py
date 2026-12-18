@@ -1,172 +1,511 @@
 """
-Tests for a start on a grouped player whose first item cannot be loaded.
+Tests for a play request on a grouped player whose first item cannot be loaded.
 
-A play request on a player loads its first item before the player is taken out of its group or
-sync. While the group plays a source that allows one stream, that load fails while the player
-still plays the group's stream. The failed start must not stop its device, which would silence
-the whole group.
+Player "a" is synced to player "b", or a dynamic or static member of group player "g", and its
+play_media_overrides_group setting is on: a play request on a's own queue loads the first item
+on that queue and only then takes a out of its group. While the owner of the group plays a source
+that allows one stream, a request for that source on a fails to load while a still plays the
+group's stream. The failed start must not stop a's device, which would silence the group.
+
+The real queue and players controllers, the real audio buffer and the real source-slot code run;
+only the source audio, the stream details lookup and the devices are fakes.
 """
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
-from collections.abc import AsyncIterator
-from functools import partial
-from types import SimpleNamespace
-from typing import Any, NamedTuple
-from unittest.mock import AsyncMock, MagicMock, Mock
+import functools
+from collections.abc import AsyncGenerator, AsyncIterator, Callable
+from typing import Any, cast
+from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 import pytest
-from music_assistant_models.enums import PlayerType
+from music_assistant_models.enums import (
+    ContentType,
+    MediaType,
+    PlaybackState,
+    PlayerFeature,
+    PlayerType,
+    ProtocolRole,
+    ProviderType,
+    QueueOption,
+    StreamType,
+)
 from music_assistant_models.errors import MediaNotFoundError
+from music_assistant_models.media_items import AudioFormat, ItemMapping, ProviderMapping, Track
 from music_assistant_models.player_queue import PlayerQueue
 from music_assistant_models.queue_item import QueueItem
+from music_assistant_models.streamdetails import StreamDetails
+from music_assistant_models.unique_list import UniqueList
 
+import music_assistant.controllers.player_queues.stream_slots as slots_mod
+import music_assistant.controllers.streams.audio as audio_mod
+from music_assistant.constants import CONF_PLAY_MEDIA_OVERRIDES_GROUP
 from music_assistant.controllers.player_queues import PlayerQueuesController
+from music_assistant.controllers.player_queues.media_resolver import ResolvedItem
 from music_assistant.controllers.player_queues.state import PlayerQueueData
-from music_assistant.controllers.players import PlayerController
-from music_assistant.models.music_provider import MusicProvider, ProviderStreamLimitError
+from music_assistant.controllers.streams.audio import StreamsAudio
+from music_assistant.controllers.streams.audio_buffer import AudioBuffer
+from music_assistant.helpers.provider_access import PlaybackSources
+from music_assistant.models.music_provider import (
+    MusicProvider,
+    ProviderStreamHeldError,
+    ProviderStreamLimitError,
+)
+from music_assistant.models.player import Player, PlayerMedia
+from tests.common import MockProtocol, MockProvider, attach_mock, grouping_player_controller
 
-QUEUE_ID = "member"
-FAILURES = ["stream-limit", "no-more-tracks", "no-item"]
+INSTANCE = "svc--one"
+PCM = AudioFormat(content_type=ContentType.PCM_S16LE, sample_rate=8000, bit_depth=16)
+KINDS = ["synced", "dynamic", "static"]
+OWNER = {"synced": "b", "dynamic": "g", "static": "g"}
+# the source of an item with this id prefix is gone
+GONE = "gone"
 
 
-class _Harness(NamedTuple):
-    """The controller under test and the mocks it reports to."""
+class _OneStream(MusicProvider):
+    """A music provider that allows one concurrent stream."""
 
-    ctrl: PlayerQueuesController
-    queue_data: PlayerQueueData
-    mass: MagicMock
+    @property
+    def max_concurrent_streams(self) -> int:
+        """Return the one stream the provider allows."""
+        return 1
 
 
-def _player(
-    player_id: str, synced_to: str | None = None, active_group: str | None = None
-) -> SimpleNamespace:
-    """
-    Build a player with the given sync leader or group.
+def _provider() -> MusicProvider:
+    """Build the single-stream provider."""
+    manifest = MagicMock(domain="svc", type=ProviderType.MUSIC)
+    manifest.name = "Svc"
+    config = MagicMock(instance_id=INSTANCE)
+    config.name = "Svc"
+    config.get_value.return_value = "GLOBAL"
+    return _OneStream(MagicMock(), manifest, config)
 
-    :param player_id: The id of the player.
-    :param synced_to: The player it is synced to, if any.
-    :param active_group: The group player it plays along with, if any.
-    """
-    return SimpleNamespace(
-        player_id=player_id,
-        type=PlayerType.PLAYER,
-        protocol_parent_id=None,
-        state=SimpleNamespace(synced_to=synced_to, active_group=active_group),
+
+def _track(item_id: str) -> Track:
+    """Build a track on the single-stream provider."""
+    return Track(
+        item_id=item_id,
+        provider=INSTANCE,
+        name=f"Track {item_id}",
+        duration=180,
+        artists=UniqueList(
+            [ItemMapping(item_id="x", provider=INSTANCE, name="X", media_type=MediaType.ARTIST)]
+        ),
+        provider_mappings={
+            ProviderMapping(item_id=item_id, provider_domain="svc", provider_instance=INSTANCE)
+        },
     )
 
 
-def _controller(synced_to: str | None = None, active_group: str | None = None) -> _Harness:
-    """
-    Build a bare controller with the queue of one player, synced or in a group as given.
+class _Setup:
+    """Players a, b, c and group g, their queues, the provider and the streams side."""
 
-    :param synced_to: The player the queue's player is synced to, if any.
-    :param active_group: The group player the queue's player plays along with, if any.
-    """
-    ctrl = PlayerQueuesController.__new__(PlayerQueuesController)
-    queue = PlayerQueue(
-        queue_id=QUEUE_ID, active=True, display_name="Member", available=True, items=1
-    )
-    queue_data = PlayerQueueData(queue=queue)
-    queue_data.items = [QueueItem(queue_id=QUEUE_ID, queue_item_id="i1", name="i1", duration=200)]
-    ctrl._queue_data = {QUEUE_ID: queue_data}
-    ctrl.logger = MagicMock()
-    ctrl.signal_update = Mock()  # type: ignore[method-assign]
-    ctrl.on_player_update = Mock()  # type: ignore[method-assign]
-    ctrl._check_player_permission = Mock()  # type: ignore[method-assign]
-    ctrl._set_transitioning = Mock()  # type: ignore[method-assign]
-    ctrl._get_resume_position = AsyncMock(return_value=0)  # type: ignore[method-assign]
-    ctrl._get_next_index = Mock(return_value=None)  # type: ignore[method-assign]
-    ctrl._cleanup_queue_audio_data = Mock()  # type: ignore[method-assign]
+    def __init__(self, kind: str | None, holder_realtime: bool) -> None:
+        """
+        Build the players with the owner of a's group playing an item of the provider.
 
-    mass = MagicMock()
-    players = {
-        player.player_id: player
-        for player in (
-            _player(QUEUE_ID, synced_to=synced_to, active_group=active_group),
-            _player("leader"),
-            _player("group"),
+        :param kind: How a is captured: synced (to b), dynamic or static (member of g), or None
+            for an ungrouped a that plays on its own, as b does.
+        :param holder_realtime: Whether the owner's item is a realtime source.
+        """
+        self.kind = kind
+        self.owner = OWNER[kind] if kind else "b"
+        self.holder_realtime = holder_realtime
+        self.device_stops: list[str] = []
+        self.device_plays: list[str] = []
+        self.tasks: list[asyncio.Future[Any]] = []
+        self.provider = _provider()
+        players = grouping_player_controller("a", "b", "c")
+        self.players = players
+        mass = cast("MagicMock", players.mass)
+        self.mass = mass
+        mass.config.get_player_value = MagicMock(
+            side_effect=lambda _pid, key, default=None: (
+                True if key == CONF_PLAY_MEDIA_OVERRIDES_GROUP else default
+            )
         )
-    }
-    mass.players.get_player = Mock(side_effect=lambda player_id, *_args: players.get(player_id))
-    # the real resolution of whose stream a player plays
-    mass.players._audio_source_owner = partial(PlayerController._audio_source_owner, mass.players)
-    mass.players._handle_cmd_stop = AsyncMock()
-    mass.players.play_media = AsyncMock()
+        mass.config.get_raw_core_config_value = MagicMock(
+            side_effect=lambda _conf, _key, default=None: default
+        )
+        mass.get_provider = Mock(
+            side_effect=lambda inst, **_kwargs: self.provider if inst == INSTANCE else None
+        )
+        mass.create_task = Mock(side_effect=self._create_task)
+        mass.music.get_library_item_by_prov_id = AsyncMock(return_value=None)
+        mass.music.get_item_by_uri = AsyncMock(
+            side_effect=lambda uri: _track(uri.rsplit("/", 1)[-1])
+        )
+        mass.music.mark_item_played = AsyncMock()
+        mass.music.check_item_playable_for_user = Mock()
+        mass.music.get_playback_speed = AsyncMock(return_value=1.0)
+        mass.streams.audio_analysis.start_analysis = AsyncMock()
+        _, group = attach_mock(
+            MockProvider("group", instance_id="group", mass=mass),
+            "group_g",
+            "Group G",
+            role=ProtocolRole.VIRTUAL,
+            player_type=PlayerType.GROUP,
+            player_id="g",
+        )
+        group._attr_supported_features.add(PlayerFeature.SET_MEMBERS)
+        for player_id in players._players:
+            self.protocol(player_id)._attr_playback_state = PlaybackState.IDLE
+        owner = self.protocol(self.owner)
+        owner._attr_active_source = self.owner
+        owner._attr_playback_state = PlaybackState.PLAYING
+        if kind == "synced":
+            owner._attr_group_members = ["proto_b", "proto_a", "proto_c"]
+        elif kind is not None:
+            group._attr_powered = True
+            # a group reports its members by their player ids
+            group._attr_group_members = ["a", "b", "c"]
+            group._attr_static_group_members = ["a", "b", "c"] if kind == "static" else []
+        if kind is not None:
+            for player_id in "abc":
+                self.protocol(player_id)._attr_playback_state = PlaybackState.PLAYING
+        else:
+            self.protocol("a")._attr_active_source = "a"
+            self.protocol("a")._attr_playback_state = PlaybackState.PLAYING
+        self._stub_devices()
+        self.queues = self._queue_controller()
+        mass.player_queues = self.queues
+        self.audio = self._streams_audio()
+        mass.streams.audio = self.audio
+        self.refresh()
+        if kind is not None:
+            assert self.owner_of("a") == self.owner
 
-    @contextlib.asynccontextmanager
-    async def _no_lock(*_args: Any, **_kwargs: Any) -> AsyncIterator[None]:
-        """Stand in for the playback lock the play and stop actions take."""
+    def protocol(self, player_id: str) -> MockProtocol:
+        """Return the protocol of the given player's device."""
+        return cast("MockProtocol", self.players._players[player_id].own_protocol)
+
+    def owner_of(self, player_id: str) -> str:
+        """Return the id of the player that owns the given player's playback."""
+        player = self.players._players[player_id]
+        return self.players.get_playback_owner(player).player_id
+
+    def refresh(self) -> None:
+        """Derive every player's state again, the owner first."""
+        for _ in range(2):
+            for player in sorted(self.players._players.values(), key=lambda p: p.player_id != "g"):
+                player._cache.clear()
+                for protocol in player.attached_protocols.values():
+                    protocol._cache.clear()
+                player.update_state(force_update=True, signal_event=False)
+
+    async def start_owner(self) -> None:
+        """Let the owner's queue play an item whose buffer takes the provider's one stream."""
+        item = QueueItem(
+            queue_id=self.owner,
+            queue_item_id="held",
+            name="Held",
+            duration=180,
+            media_item=_track("held"),
+        )
+        data = self.queues._queue_data[self.owner]
+        data.session_id = f"session-{self.owner}"
+        item.streamdetails = StreamDetails(
+            provider=INSTANCE,
+            item_id="held",
+            audio_format=PCM,
+            media_type=MediaType.TRACK,
+            stream_type=StreamType.CUSTOM,
+            duration=180,
+            queue_id=self.owner,
+            is_realtime=self.holder_realtime,
+            queue_session_id=data.session_id,
+        )
+        data.items = [item]
+        data.queue.state = PlaybackState.PLAYING
+        data.queue.current_index = 0
+        data.queue.current_item = item
+        self.holder_buffer = await AudioBuffer.get_buffer(
+            self.mass,
+            item.streamdetails,
+            wait_ready=True,
+            source_wait_timeout=0,
+            on_created=functools.partial(self.queues.register_audio_buffer, item),
+        )
+        assert not self.provider.has_available_stream_slot
+
+    async def cleanup(self) -> None:
+        """Clear every buffer and cancel the tasks the test started."""
+        for data in self.queues._queue_data.values():
+            for item in data.items:
+                if item.streamdetails and item.streamdetails.buffer:
+                    await item.streamdetails.buffer.clear()
+        await self.holder_buffer.clear()
+        for task in self.tasks:
+            task.cancel()
+        await asyncio.gather(*self.tasks, return_exceptions=True)
+
+    def _create_task(self, target: Any, **_kwargs: Any) -> asyncio.Future[Any]:
+        """Run a coroutine as a task; anything else is done at once."""
+        if asyncio.iscoroutine(target):
+            task = asyncio.ensure_future(target)
+            self.tasks.append(task)
+            return task
+        future: asyncio.Future[Any] = asyncio.get_running_loop().create_future()
+        future.set_result(None)
+        return future
+
+    def _stub_devices(self) -> None:
+        """Record what the devices are told to do instead of reaching any of them."""
+        players = self.players
+
+        async def _played(player_id: str, _media: PlayerMedia) -> None:
+            self.device_plays.append(player_id)
+            protocol = self.protocol(player_id)
+            protocol._attr_playback_state = PlaybackState.PLAYING
+            protocol._attr_active_source = player_id
+            self.refresh()
+
+        async def _set_members(
+            parent: Player, _to_add: Any = None, player_ids_to_remove: Any = None
+        ) -> None:
+            protocol = self.protocol(parent.player_id)
+            # a group names its members by player id, the protocol of a sync leader by protocol id
+            removed = {
+                player_id if protocol.role == ProtocolRole.VIRTUAL else f"proto_{player_id}"
+                for player_id in player_ids_to_remove or []
+            }
+            protocol._attr_group_members = [
+                member for member in protocol._attr_group_members if member not in removed
+            ]
+            for player_id in player_ids_to_remove or []:
+                self.protocol(player_id)._attr_playback_state = PlaybackState.IDLE
+            self.refresh()
+
+        players._handle_play_media = AsyncMock(side_effect=_played)  # type: ignore[method-assign]
+        players._handle_set_members = AsyncMock(side_effect=_set_members)  # type: ignore[method-assign]
+        players._handle_cmd_power = AsyncMock()  # type: ignore[method-assign]
+
+        for player_id in players._players:
+
+            async def _stop(player_id: str = player_id) -> None:
+                self.device_stops.append(player_id)
+                stopped = self.protocol(player_id)
+                stopped._attr_playback_state = PlaybackState.IDLE
+                if player_id == "g":
+                    # a static group that stops lets its members go
+                    if self.kind == "static":
+                        stopped._attr_group_members = []
+                    stopped._attr_active_source = None
+                self.refresh()
+
+            self.protocol(player_id).stop = _stop  # type: ignore[method-assign]
+
+        @contextlib.asynccontextmanager
+        async def _no_wait(*_args: Any, **_kwargs: Any) -> AsyncIterator[None]:
+            yield
+
+        players.wait_for_player_update = _no_wait  # type: ignore[method-assign]
+
+    def _streams_audio(self) -> StreamsAudio:
+        """Build the real streams audio side, over a fake source of the provider."""
+        audio = StreamsAudio(self.mass)
+        audio.get_stream_details = AsyncMock(side_effect=self._stream_details)  # type: ignore[method-assign]
+        audio._get_media_stream = self._source  # type: ignore[method-assign]
+        audio._source_selection.get_stream_providers = Mock(return_value=[self.provider])  # type: ignore[method-assign]
+        audio._source_selection.has_alternative_match_providers = Mock(return_value=False)  # type: ignore[method-assign]
+        return audio
+
+    def _queue_controller(self) -> Any:
+        """Build the queue controller over the players, with an empty queue for each."""
+        ctrl: Any = PlayerQueuesController.__new__(PlayerQueuesController)
+        ctrl.logger = Mock()
+        ctrl.mass = self.mass
+        ctrl._queue_data = {
+            queue_id: PlayerQueueData(
+                queue=PlayerQueue(
+                    queue_id=queue_id,
+                    active=True,
+                    display_name=queue_id.upper(),
+                    available=True,
+                    items=0,
+                )
+            )
+            for queue_id in ("a", "b", "c", "g")
+        }
+        ctrl.signal_update = Mock()
+        ctrl.on_player_update = Mock()
+        ctrl.get_config_value = Mock(return_value=QueueOption.REPLACE.value)
+        ctrl._managed_pool = Mock()
+        ctrl._smart_shuffle = Mock()
+        ctrl._smart_shuffle.is_enabled = Mock(return_value=False)
+        ctrl._media_resolver = Mock()
+        ctrl._media_resolver._resolve_media_items = AsyncMock(
+            side_effect=lambda media_item, *_args, **_kwargs: [ResolvedItem(media_item)]
+        )
+        return ctrl
+
+    async def _stream_details(
+        self,
+        queue_item: QueueItem,
+        *_args: Any,
+        excluded_provider_instances: Any = None,
+        **_kwargs: Any,
+    ) -> StreamDetails:
+        """Return the details of an item on the provider, the same kind of source as held."""
+        item_id = queue_item.media_item.item_id if queue_item.media_item else ""
+        if item_id.startswith(GONE) or (
+            excluded_provider_instances and INSTANCE in excluded_provider_instances
+        ):
+            raise MediaNotFoundError(f"{item_id} is gone")
+        if queue_item.streamdetails is not None:
+            return queue_item.streamdetails
+        return StreamDetails(
+            provider=INSTANCE,
+            item_id=item_id,
+            audio_format=PCM,
+            media_type=MediaType.TRACK,
+            stream_type=StreamType.CUSTOM,
+            duration=180,
+            queue_id=queue_item.queue_id,
+            is_realtime=self.holder_realtime,
+        )
+
+    async def _source(self, *_args: Any, **_kwargs: Any) -> AsyncGenerator[bytes]:
+        """Deliver a little audio, then keep the source (and its stream) open."""
+        for _ in range(3):
+            yield b"\x00" * PCM.pcm_sample_size
+        await asyncio.Event().wait()
+
+
+@pytest.fixture(autouse=True)
+def _no_playback_sources() -> Any:
+    """Leave out the active playback sources a real server would report."""
+    with (
+        patch.object(
+            audio_mod, "playback_sources", AsyncMock(return_value=PlaybackSources(None, []))
+        ),
+        patch.object(
+            slots_mod, "playback_sources_for", Mock(return_value=PlaybackSources(None, []))
+        ),
+    ):
         yield
 
-    mass.players.get_group_and_player_lock = _no_lock
-    ctrl.mass = mass
-    return _Harness(ctrl, queue_data, mass)
+
+@contextlib.asynccontextmanager
+async def _setup(kind: str | None, holder_realtime: bool) -> AsyncIterator[_Setup]:
+    """Yield a setup whose owner is playing, cleaned up afterwards."""
+    setup = _Setup(kind, holder_realtime)
+    # a start waits this long for the held stream before it gives up
+    setup.audio.get_audio_buffer = functools.partial(  # type: ignore[method-assign]
+        setup.audio.get_audio_buffer, capacity_wait_timeout=0.2
+    )
+    await setup.start_owner()
+    try:
+        yield setup
+    finally:
+        await setup.cleanup()
 
 
-async def _fail_start(harness: _Harness, failure: str) -> str:
-    """
-    Start the queue so that it fails at the given point, expect its error and return its session.
-
-    :param harness: The controller to start the queue on.
-    :param failure: stream-limit (the provider has no stream left), no-more-tracks (the item
-        cannot be played and none follows) or no-item (the index has no item).
-    """
-    ctrl = harness.ctrl
-    if failure == "stream-limit":
-        provider = MagicMock(spec=MusicProvider)
-        provider.max_concurrent_streams = 1
-        provider.name = "Spotify"
-        provider.instance_id = "spotify--1"
-        ctrl._load_item = AsyncMock(  # type: ignore[method-assign]
-            side_effect=ProviderStreamLimitError(provider, 15)
-        )
-        with pytest.raises(ProviderStreamLimitError):
-            await ctrl.play_index(QUEUE_ID, 0)
-    elif failure == "no-more-tracks":
-        ctrl._load_item = AsyncMock(side_effect=MediaNotFoundError("unplayable"))  # type: ignore[method-assign]
-        with pytest.raises(MediaNotFoundError, match="no more tracks"):
-            await ctrl.play_index(QUEUE_ID, 0)
-    else:
-        ctrl._load_item = AsyncMock()  # type: ignore[method-assign]
-        with pytest.raises(MediaNotFoundError, match="No playable item"):
-            await ctrl.play_index(QUEUE_ID, 5)
-    session_id: str = harness.mass.streams.audio_processing.start_session.call_args.args[1]
-    return session_id
+def _shuffled_batch() -> list[Track]:
+    return [_track("t1"), _track("t2"), _track("t3")]
 
 
-@pytest.mark.parametrize("failure", FAILURES)
+# the request on a, the error its refused start raises, and whether the held item is realtime
+REFUSED = {
+    "shuffled-batch-realtime-holder": (_shuffled_batch, True, ProviderStreamHeldError, True),
+    "timed-out-wait-non-realtime-holder": (
+        lambda: _track("t1"),
+        None,
+        ProviderStreamLimitError,
+        False,
+    ),
+}
+
+
+def _assert_group_untouched(setup: _Setup) -> None:
+    """Assert that a is still in its group and the group plays on as before."""
+    assert setup.device_stops == []
+    assert setup.owner_of("a") == setup.owner
+    owner_data = setup.queues._queue_data[setup.owner]
+    assert owner_data.session_id == f"session-{setup.owner}"
+    assert owner_data.queue.state == PlaybackState.PLAYING
+    assert setup.holder_buffer.is_buffering
+    assert not setup.provider.has_available_stream_slot
+    assert setup.queues._queue_data["a"].session_id is None
+
+
+@pytest.mark.parametrize("kind", KINDS)
+@pytest.mark.parametrize("refusal", list(REFUSED))
+async def test_a_refused_start_keeps_the_group_playing(kind: str, refusal: str) -> None:
+    """A start that cannot get the held stream raises as before and stops no device."""
+    media, shuffle, error, holder_realtime = REFUSED[refusal]
+    async with _setup(kind, holder_realtime) as setup:
+        with pytest.raises(error):
+            await setup.queues.play_media("a", media(), QueueOption.REPLACE, shuffle=shuffle)
+        await asyncio.sleep(0)
+
+        _assert_group_untouched(setup)
+        assert setup.device_plays == []
+
+
+@pytest.mark.parametrize("kind", KINDS)
 @pytest.mark.parametrize(
-    ("synced_to", "active_group"),
-    [("leader", None), (None, "group")],
-    ids=["synced", "group-member"],
+    ("count", "message"),
+    [(3, "no more tracks available"), (6, "No playable item found to start playback")],
+    ids=["last-item-fails", "load-attempts-run-out"],
 )
-async def test_failed_start_keeps_the_group_playing(
-    failure: str, synced_to: str | None, active_group: str | None
+async def test_an_unplayable_start_keeps_the_group_playing(
+    kind: str, count: int, message: str
 ) -> None:
-    """A player still playing its group's stream is not stopped when its own start fails."""
-    harness = _controller(synced_to=synced_to, active_group=active_group)
+    """A start whose items are all gone raises as before and stops no device."""
+    async with _setup(kind, holder_realtime=False) as setup:
+        with pytest.raises(MediaNotFoundError, match=message):
+            await setup.queues.play_media(
+                "a", [_track(f"{GONE}{i}") for i in range(count)], QueueOption.REPLACE
+            )
+        await asyncio.sleep(0)
 
-    session_id = await _fail_start(harness, failure)
-
-    harness.mass.players._handle_cmd_stop.assert_not_awaited()
-    harness.mass.players.play_media.assert_not_awaited()
-    # the session the failed start opened still ends, with whatever audio it attached
-    assert harness.queue_data.session_id is None
-    harness.mass.streams.audio_processing.clear.assert_called_once_with(QUEUE_ID, session_id)
-    harness.ctrl._cleanup_queue_audio_data.assert_called_once_with(QUEUE_ID, session_id)  # type: ignore[attr-defined]
+        _assert_group_untouched(setup)
 
 
-@pytest.mark.parametrize("failure", FAILURES)
-@pytest.mark.parametrize("synced_to", [None, QUEUE_ID], ids=["ungrouped", "synced-to-itself"])
-async def test_failed_start_stops_a_player_on_its_own(failure: str, synced_to: str | None) -> None:
+@pytest.mark.parametrize(
+    ("media", "shuffle", "error", "holder_realtime"),
+    [
+        (_shuffled_batch, True, ProviderStreamHeldError, True),
+        (lambda: [_track(f"{GONE}{i}") for i in range(3)], None, MediaNotFoundError, False),
+    ],
+    ids=["refused", "unplayable"],
+)
+async def test_a_failed_start_on_an_ungrouped_player_stops_it(
+    media: Callable[[], list[Track]],
+    shuffle: bool | None,
+    error: type[Exception],
+    holder_realtime: bool,
+) -> None:
     """A player that plays on its own is stopped when its start fails."""
-    harness = _controller(synced_to=synced_to)
+    async with _setup(None, holder_realtime) as setup:
+        with pytest.raises(error):
+            await setup.queues.play_media("a", media(), QueueOption.REPLACE, shuffle=shuffle)
+        await asyncio.sleep(0)
 
-    session_id = await _fail_start(harness, failure)
+        assert setup.device_stops == ["a"]
+        assert setup.queues._queue_data["a"].session_id is None
+        assert setup.queues._queue_data["b"].session_id == "session-b"
 
-    harness.mass.players._handle_cmd_stop.assert_awaited_once_with(QUEUE_ID)
-    assert harness.queue_data.session_id is None
-    harness.mass.streams.audio_processing.clear.assert_called_once_with(QUEUE_ID, session_id)
-    harness.ctrl._cleanup_queue_audio_data.assert_called_once_with(QUEUE_ID, session_id)  # type: ignore[attr-defined]
+
+@pytest.mark.parametrize("kind", KINDS)
+async def test_the_request_plays_once_the_holder_is_stopped(kind: str) -> None:
+    """After the refusal the holder is stopped, and the same request takes a out and plays."""
+    async with _setup(kind, holder_realtime=True) as setup:
+        with pytest.raises(ProviderStreamHeldError) as exc_info:
+            await setup.queues.play_media("a", _shuffled_batch(), QueueOption.REPLACE, shuffle=True)
+        assert exc_info.value.data is not None
+        holder = exc_info.value.data["queue_id"]
+        assert holder == setup.owner
+
+        await setup.queues.stop(holder)
+        async with asyncio.timeout(1):
+            while not setup.provider.has_available_stream_slot:
+                await asyncio.sleep(0.01)
+        await setup.queues.play_media("a", _shuffled_batch(), QueueOption.REPLACE, shuffle=True)
+
+        assert setup.device_plays == ["a"]
+        assert setup.owner_of("a") == "a"
+        assert setup.queues._queue_data["a"].session_id is not None

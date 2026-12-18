@@ -42,11 +42,10 @@ def _controller() -> tuple[PlayerQueuesController, PlayerQueue]:
 
 
 def _player(uri: str) -> Player:
-    """Build a player that reports the given stream URL."""
+    """Build a player whose rendering protocol reports the given stream URL."""
+    protocol = SimpleNamespace(current_media=PlayerMedia(uri=uri))
     player = SimpleNamespace(
-        active_output_protocol=None,
-        current_media=PlayerMedia(uri=uri),
-        state=SimpleNamespace(corrected_elapsed_time=21.0),
+        resolve_output_protocol=lambda: protocol, corrected_elapsed_time=21.0, fake_paused=False
     )
     return cast("Player", player)
 

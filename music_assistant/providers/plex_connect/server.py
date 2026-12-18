@@ -12,9 +12,11 @@ from typing import TYPE_CHECKING
 from aiohttp import web
 from music_assistant_models.enums import EventType
 
+from music_assistant.providers.plex.helpers import compute_client_id
+
 from .gdm import PlexGDMAdvertiser
 from .playback import PlaybackMixin
-from .plextv import build_version, compute_client_id
+from .plextv import build_version
 from .queue_client import PlayerQueueClient
 from .queue_commands import QueueCommandsMixin
 from .queue_sync import QueueSyncMixin
@@ -176,7 +178,7 @@ class PlexRemoteControlServer(QueueCommandsMixin, PlaybackMixin, QueueSyncMixin,
 
         self.player = self.provider.mass.players.get_player(self._ma_player_id)  # type: ignore[arg-type]
 
-        self.device_name = f"{self.player.display_name}" if self.player else "Music Assistant"
+        self.device_name = self.player.name if self.player else "Music Assistant"
 
         self.headers = {
             "X-Plex-Device-Name": self.device_name,
@@ -240,7 +242,7 @@ class PlexRemoteControlServer(QueueCommandsMixin, PlaybackMixin, QueueSyncMixin,
         if self._ma_player_id:
             player = self.provider.mass.players.get_player(self._ma_player_id)
             if player:
-                player_name = player.display_name
+                player_name = player.name
 
         xml = f"""<?xml version="1.0" encoding="UTF-8"?>
 <MediaContainer machineIdentifier="{self.client_id}" version="1.0">
@@ -321,7 +323,7 @@ class PlexRemoteControlServer(QueueCommandsMixin, PlaybackMixin, QueueSyncMixin,
             else None
         )
         if player:
-            player_name = player.display_name
+            player_name = player.name
             queue = self.provider.mass.players.get_active_queue(player)
             state = self._resolve_plex_state(player, queue)
 
@@ -362,6 +364,11 @@ class PlexRemoteControlServer(QueueCommandsMixin, PlaybackMixin, QueueSyncMixin,
         LOGGER.info(f"Plex remote control server started on HTTP port {self.port}")
 
         if self._ma_player_id:
+            self._unsub_callbacks.append(
+                self.provider.playback_reporter.add_play_queue(
+                    self._ma_player_id, self._play_queue_params
+                )
+            )
             self._unsub_callbacks.append(
                 self.provider.mass.subscribe(
                     self._handle_state_event,

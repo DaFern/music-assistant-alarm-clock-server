@@ -34,7 +34,7 @@ ARD_ACCOUNTS_URL = "https://accounts.ard.de"
 # "at" is the client id of the ARD Sounds TV app (tv.ardaudiothek.de)
 DEVICE_CODE_URL = f"{ARD_ACCOUNTS_URL}/device/code?clientId=at"
 REFRESH_API_URL = "https://securetoken.googleapis.com/v1/token"
-SECURE_TOKEN_KEY = "AIzaSyAL4nnUjVtYRYguHLBcBo7BHTqOyPN-lx0"
+SECURE_TOKEN_KEY = "AIzaSyAL4nnUjVtYRYguHLBcBo7BHTqOyPN-lx0"  # noqa: S105 - public API key of the ARD Sounds TV app
 FIRESTORE_DOCUMENTS_URL = (
     "https://firestore.googleapis.com/v1/projects/ardmt-prod/databases/(default)/documents"
 )

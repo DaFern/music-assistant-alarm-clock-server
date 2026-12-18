@@ -5,12 +5,14 @@ from __future__ import annotations
 from unittest.mock import AsyncMock, patch
 from urllib.parse import quote
 
+import pytest
 from aiohttp import web
 from aiohttp.test_utils import make_mocked_request
 from music_assistant_models.auth import User, UserRole
 
 from music_assistant.controllers.webserver.controller import WebserverController
 from music_assistant.controllers.webserver.helpers.auth_providers import AuthResult
+from music_assistant.controllers.webserver.helpers.login_flow import AuthTransport
 from music_assistant.helpers.json import json_dumps
 from music_assistant.helpers.redirect_validation import build_code_redirect_url
 from music_assistant.mass import MusicAssistant
@@ -63,11 +65,21 @@ async def test_auth_callback_serializes_script_values_safely(
     assert f"const token = {json_dumps(token)};" in response.text
 
 
-async def test_auth_callback_idp_error_exchanges_no_code(mass_minimal: MusicAssistant) -> None:
+@pytest.mark.parametrize("known_state", [True, False])
+async def test_auth_callback_idp_error_consumes_state(
+    mass_minimal: MusicAssistant, known_state: bool
+) -> None:
     """An error from the identity provider ends the sign-in without exchanging a code."""
     webserver = WebserverController(mass_minimal)
     mass_minimal.webserver = webserver
-    state = "some-state"
+    pending = webserver.auth.pending_logins.start(
+        "homeassistant",
+        AuthTransport.DIRECT,
+        "http://localhost:8095/auth/callback?provider_id=homeassistant",
+        "verifier",
+        return_url="http://localhost:8095/",
+    )
+    state = pending.state if known_state else "unknown-state"
     error = quote("<script>alert(1)</script>", safe="")
     request = make_mocked_request(
         "GET",
@@ -90,6 +102,8 @@ async def test_auth_callback_idp_error_exchanges_no_code(mass_minimal: MusicAssi
     assert response.text is not None
     assert "<script>" not in response.text
     assert "localhost:8095" not in response.text
+    # only the sign-in named by the state is consumed
+    assert (webserver.auth.pending_logins.pop(pending.state) is None) is known_state
 
 
 async def test_auth_callback_idp_error_without_state(mass_minimal: MusicAssistant) -> None:

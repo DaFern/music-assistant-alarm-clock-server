@@ -48,7 +48,7 @@ async def run_setup(session: SetupSession) -> None:
 
     :param session: The setup session driving the flow.
     """
-    errors: dict[str, str] | None = None
+    errors: dict[str, str | SetupFlowError] | None = None
     signed_in = bool(session.context.setup_data.get(CONF_REFRESH_TOKEN))
     while True:
         values = await session.form(
@@ -79,7 +79,12 @@ async def run_setup(session: SetupSession) -> None:
             except LoginFailed as err:
                 session.mass.logger.warning("ARD account login failed: %s", err)
                 # the reason stays in the log, the form shows a message that can be translated
-                errors = {"base": "login_failed"}
+                errors = {
+                    "base": SetupFlowError(
+                        "Signing in to your ARD account failed. Please try again.",
+                        translation_key="login_failed",
+                    )
+                }
                 continue
             collected.update(
                 {
@@ -95,7 +100,7 @@ async def run_setup(session: SetupSession) -> None:
             await session.finish(collected)
             return
         except SetupFlowError as err:
-            errors = {"base": err.translation_key or str(err)}
+            errors = {"base": err}
 
 
 async def _device_login(session: SetupSession) -> ArdTokens:
@@ -118,6 +123,7 @@ async def _device_login(session: SetupSession) -> ArdTokens:
                 url=str(device["verification_uri"]),
                 step_id="device_login",
                 expires_in=max(0.0, min(float(device.get("expires_in") or 180), remaining)),
+                copy_text=user_code,
                 translation_params=[user_code],
             )
         except StepExpiredError:

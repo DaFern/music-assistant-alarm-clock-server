@@ -3,31 +3,15 @@
 from __future__ import annotations
 
 from typing import cast
-from unittest.mock import AsyncMock, MagicMock, Mock
+from unittest.mock import AsyncMock, Mock
 
-import pytest
 from music_assistant_models.enums import MediaType
 
-from music_assistant.providers.gpodder import SUPPORTED_FEATURES, GPodder
+from music_assistant.providers.gpodder import GPodder
 
-FEED = "https://example.com/feed.xml"
+from .conftest import FEED
+
 STREAM_URL = "https://example.com/Episode54 Indy 1.mp3"
-
-
-@pytest.fixture
-def provider() -> GPodder:
-    """Return a gPodder provider whose server and cached feeds are stubbed."""
-    mass = MagicMock()
-    mass.cache.set = AsyncMock()
-    config = Mock(instance_id="gpodder--test")
-    config.get_value.side_effect = lambda key, default=None: {"log_level": "INFO"}.get(key, default)
-    provider = GPodder(mass, Mock(domain="gpodder"), config, SUPPORTED_FEATURES)
-    provider._client = Mock()
-    provider.max_episodes = 0
-    provider.timestamp_subscriptions = 0
-    provider.timestamp_actions = 100
-    provider.progress_guard_timestamp = 0.0
-    return provider
 
 
 async def test_episode_with_a_space_in_guid_and_stream_url(provider: GPodder) -> None:

@@ -9,6 +9,7 @@ import re
 import struct
 import time
 from contextlib import suppress
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from music_assistant.constants import VERBOSE_LOG_LEVEL
@@ -16,6 +17,17 @@ from music_assistant.constants import VERBOSE_LOG_LEVEL
 if TYPE_CHECKING:
     from collections.abc import Callable
     from logging import Logger
+
+
+@dataclass
+class MdnsService:
+    """An mDNS service that shairport-sync hands over for publishing."""
+
+    # service type without domain, e.g. "_raop._tcp"
+    service_type: str
+    name: str
+    port: int
+    txt: dict[str, str]
 
 
 class MetadataReader:
@@ -80,7 +92,7 @@ class MetadataReader:
         while not self._stop:
             try:
                 await self._read_metadata()
-            except Exception as err:
+            except Exception as err:  # noqa: BLE001 - the reader loop must keep running
                 # Only the first failure of a streak is worth an error, retries are noise.
                 log = self.logger.error if backoff == 1 else self.logger.debug
                 log("Metadata reader failed, retrying in %ss: %s", backoff, err)
@@ -164,7 +176,7 @@ class MetadataReader:
                 else:
                     # Wait for more data
                     break
-            except Exception as err:
+            except Exception as err:  # noqa: BLE001 - the reader must survive malformed metadata
                 self.logger.error("Unexpected error processing buffer: %s", err)
                 # Clear the buffer on unexpected error
                 self._buffer = ""
@@ -209,10 +221,19 @@ class MetadataReader:
                         if code_str in ("PICT", "astm"):
                             # Cover art and duration: keep as raw bytes
                             data = decoded_data
-                        else:
-                            # Text metadata: decode to UTF-8
+                        elif code_str in ("asar", "asal", "minm"):
+                            # Artist, album, title: decode leniently, a stray byte
+                            # shouldn't cost the whole field
                             data = decoded_data.decode("utf-8", errors="ignore")
-                    except Exception as err:
+                        else:
+                            # Other items that aren't text (like the 'copl' plist iOS sends,
+                            # with the artwork in it) stay bytes, so they're never logged as text
+                            try:
+                                text = decoded_data.decode("utf-8")
+                            except UnicodeDecodeError:
+                                text = None
+                            data = decoded_data if text is None or "\x00" in text else text
+                    except ValueError as err:
                         self.logger.debug("Error decoding base64 data: %s", err)
 
             # Process the metadata item
@@ -226,7 +247,7 @@ class MetadataReader:
 
             task.add_done_callback(_on_task_done)
 
-        except Exception as err:
+        except Exception as err:  # noqa: BLE001 - the reader must survive malformed metadata
             self.logger.debug("Error parsing XML item: %s", err)
 
     async def _process_metadata_item(
@@ -240,12 +261,13 @@ class MetadataReader:
         :param data: Optional metadata data (string, bytes, or None).
         """
         # Don't log binary data (like cover art)
-        if code == "PICT":
+        if isinstance(data, bytes):
             self.logger.log(
                 VERBOSE_LOG_LEVEL,
-                "Metadata: type=%s, code=%s, data=<binary image data>",
+                "Metadata: type=%s, code=%s, data=<%d bytes of binary data>",
                 item_type,
                 code,
+                len(data),
             )
         else:
             self.logger.log(
@@ -279,6 +301,17 @@ class MetadataReader:
             self.logger.info("Playback ended")
             if self.on_metadata:
                 self.on_metadata({"play_state": "stopped"})
+            return
+
+        # A flush stops the audio: the client paused, or it seeks and resumes right away
+        if item_type == "ssnc" and code == "pfls":
+            if self.on_metadata:
+                self.on_metadata({"play_state": "flushed"})
+            return
+
+        if item_type == "ssnc" and code == "prsm":
+            if self.on_metadata:
+                self.on_metadata({"play_state": "resumed"})
             return
 
         # Parse core metadata (from iTunes/iOS)
@@ -358,10 +391,9 @@ class MetadataReader:
             # Send progress updates immediately (not batched with mden)
             if self.on_metadata and "elapsed_time" in self._current_metadata:
                 self.on_metadata({"elapsed_time": self._current_metadata["elapsed_time"]})
-        elif code == "paus":  # Paused
-            self._current_metadata["paused"] = True
-        elif code == "prsm":  # Playing/resumed
-            self._current_metadata["paused"] = False
+        elif code == "svrg":  # mDNS service to publish (mdns_backend = "metadata")
+            if self.on_metadata and (service := self._parse_mdns_service(data)):
+                self.on_metadata({"mdns_service": service})
 
     def _parse_volume(self, data: str) -> None:
         """
@@ -401,6 +433,33 @@ class MetadataReader:
                 current_rtp = int(parts[1])
                 elapsed_frames = current_rtp - start_rtp
                 elapsed_seconds = elapsed_frames / 44100
-                self._current_metadata["elapsed_time"] = int(elapsed_seconds)
+                self._current_metadata["elapsed_time"] = elapsed_seconds
         except (ValueError, IndexError) as err:
             self.logger.debug("Error parsing progress: %s", err)
+
+    def _parse_mdns_service(self, data: str) -> MdnsService | None:
+        """
+        Parse an mDNS service registration, or return None when it is malformed.
+
+        :param data: The `svrg` payload: `service=`, `name=` and `port=` lines, then a
+            `txt=<key=value>` line per TXT record.
+        """
+        fields: dict[str, str] = {}
+        txt: dict[str, str] = {}
+        for line in data.splitlines():
+            key, _, value = line.partition("=")
+            if key == "txt":
+                txt_key, _, txt_value = value.partition("=")
+                txt[txt_key] = txt_value
+            else:
+                fields[key] = value
+        try:
+            return MdnsService(
+                service_type=fields["service"],
+                name=fields["name"],
+                port=int(fields["port"]),
+                txt=txt,
+            )
+        except KeyError, ValueError:
+            self.logger.warning("Ignoring a malformed mDNS service registration: %r", data)
+            return None

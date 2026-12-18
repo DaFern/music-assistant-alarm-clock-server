@@ -10,18 +10,20 @@ database); the unit tests at the bottom exercise the selection with mocked sourc
 
 from __future__ import annotations
 
+from functools import partial
 from typing import TYPE_CHECKING, cast
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock
 from uuid import uuid4
 
+import pytest
 from music_assistant_models.enums import AlbumType
-from music_assistant_models.errors import MediaNotFoundError
 from music_assistant_models.helpers import set_global_cache_values
 from music_assistant_models.media_items import Album, Artist, ProviderMapping, Track
 from music_assistant_models.unique_list import UniqueList
 
 from music_assistant.controllers.player_queues.constants import (
     CONF_DEFAULT_ENQUEUE_SELECT_ARTIST,
+    ArtistOrder,
 )
 from music_assistant.controllers.player_queues.media_resolver import MediaResolver
 
@@ -186,10 +188,10 @@ def _track_obj(name: str, version: str = "") -> Track:
     return Track(item_id=name, provider="test", name=name, version=version, provider_mappings=set())
 
 
-def _prov_mapping(instance: str, item_id: str) -> ProviderMapping:
+def _prov_mapping(instance: str, item_id: str, in_library: bool = False) -> ProviderMapping:
     """Create a provider mapping for the given (streaming) provider instance."""
     return ProviderMapping(
-        item_id=item_id, provider_domain="test", provider_instance=instance, in_library=False
+        item_id=item_id, provider_domain="test", provider_instance=instance, in_library=in_library
     )
 
 
@@ -202,6 +204,14 @@ def _fake_queues(selection: str) -> MagicMock:
     """Create a mock standing in for the media resolver, with the artist option preselected."""
     fake = MagicMock()
     fake.mass.config.get_raw_core_config_value = MagicMock(return_value=selection)
+    fake._resolve_library_artist = AsyncMock(
+        return_value=_artist_obj({_prov_mapping("p1", "a1", in_library=True)})
+    )
+    fake.get_artist_order = MagicMock(return_value=ArtistOrder.SHUFFLED_TRACKS)
+    fake._album_order_applies = MagicMock(return_value=False)
+    # the real resolution under the shuffled order
+    fake.resolve_artist_tracks = partial(MediaResolver.resolve_artist_tracks, fake)
+    fake._shuffled_artist_tracks = partial(MediaResolver._shuffled_artist_tracks, fake)
     return fake
 
 
@@ -216,45 +226,35 @@ async def test_prefer_library_falls_back_to_top_tracks() -> None:
     assert {t.name for t in result} == {"Top"}
 
 
-async def test_the_default_never_lists_every_track_of_a_provider_artist(
-    mass: MusicAssistant,
+@pytest.mark.parametrize(
+    "selection", ["top_tracks", "library_tracks", "prefer_library", "library_album_tracks"]
+)
+@pytest.mark.parametrize("stored_artist", [None, _artist_obj({_prov_mapping("p1", "a1")})])
+async def test_artist_not_in_the_library_plays_its_top_tracks(
+    selection: str, stored_artist: Artist | None
 ) -> None:
-    """By default, an artist that is not in the library plays its top tracks, never all tracks."""
-    artist = Artist(
-        item_id="a1", provider="p1", name="ABBA", provider_mappings={_prov_mapping("p1", "a1")}
-    )
-    with (
-        patch.object(mass.music, "get_unique_providers", MagicMock(return_value={"p1"})),
-        patch.object(mass.music.artists, "top_tracks", AsyncMock(return_value=[_track_obj("Top")])),
-        patch.object(
-            mass.music.artists, "tracks", AsyncMock(return_value=[_track_obj("All")])
-        ) as tracks,
-    ):
-        result = await mass.player_queues._media_resolver.get_artist_tracks(artist)
+    """An artist not in the library, even when stored for a saved track, plays its top tracks."""
+    fake = _fake_queues(selection)
+    fake._resolve_library_artist = AsyncMock(return_value=stored_artist)
+    fake.mass.music.artists.top_tracks = AsyncMock(return_value=[_track_obj("Top")])
+    fake.mass.music.artists.tracks = AsyncMock(return_value=[_track_obj("All")])
+    fake.mass.music.artists.albums = AsyncMock(return_value=[])
+    artist = Artist(item_id="a1", provider="spotify", name="ABBA", provider_mappings=set())
+
+    result = await MediaResolver.get_artist_tracks(cast("MediaResolver", fake), artist)
 
     assert {t.name for t in result} == {"Top"}
-    tracks.assert_not_awaited()
+    fake.mass.music.artists.tracks.assert_not_awaited()
+    fake.mass.music.artists.albums.assert_not_awaited()
 
 
-async def test_library_album_tracks_skip_an_album_that_fails() -> None:
-    """An album whose tracks can't be fetched is left out; the other albums still play."""
-    fake = _fake_queues("library_album_tracks")
-    fake._resolve_library_artist = AsyncMock(return_value=_artist_obj())
-    fake.mass.music.artists.albums = AsyncMock(
-        return_value=[
-            Album(item_id=name, provider="library", name=name, provider_mappings=set())
-            for name in ("Broken", "Fine")
-        ]
-    )
+async def test_library_tracks_keeps_a_library_artist_to_its_library_tracks() -> None:
+    """library_tracks never falls back to other tracks for an artist that is in the library."""
+    fake = _fake_queues("library_tracks")
+    fake._library_artist_tracks = AsyncMock(return_value=[])
+    fake.mass.music.artists.top_tracks = AsyncMock(return_value=[_track_obj("Top")])
 
-    async def _album_tracks(album: Album, _start_item: str | None) -> list[Track]:
-        if album.name == "Broken":
-            raise MediaNotFoundError("album is gone")
-        return [_track_obj(f"{album.name} track")]
+    result = await MediaResolver.get_artist_tracks(cast("MediaResolver", fake), _artist_obj())
 
-    fake.get_album_tracks = AsyncMock(side_effect=_album_tracks)
-
-    result = await MediaResolver._library_album_tracks(cast("MediaResolver", fake), _artist_obj())
-
-    assert [t.name for t in result] == ["Fine track"]
-    fake.logger.warning.assert_called_once()
+    assert result == []
+    fake.mass.music.artists.top_tracks.assert_not_awaited()

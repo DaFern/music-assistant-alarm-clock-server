@@ -23,6 +23,7 @@ from music_assistant_models.queue_item import QueueItem
 from music_assistant_models.streamdetails import StreamDetails, TailOverlap
 
 from music_assistant.controllers.streams.controller import StreamsController
+from music_assistant.helpers.one_shot_briefing import OneShotMixer
 
 PCM_FORMAT = AudioFormat(
     content_type=ContentType.PCM_S16LE,
@@ -82,7 +83,7 @@ def _controller(queue_item: QueueItem) -> tuple[StreamsController, dict[str, Any
         call_kwargs.update(kwargs)
         return object()
 
-    controller.audio = MagicMock()
+    controller.audio = MagicMock(briefings=OneShotMixer())
     controller.audio_processing = MagicMock()
     controller.audio.get_queue_item_stream.side_effect = _record
     return controller, call_kwargs

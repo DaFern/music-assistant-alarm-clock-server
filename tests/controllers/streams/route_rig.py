@@ -42,6 +42,7 @@ from music_assistant.controllers.streams.kept_streams import KeptStreamKey, Kept
 from music_assistant.controllers.streams.live_sources import LiveSources
 from music_assistant.controllers.streams.queue_stream_requests import QueueStreamRequests
 from music_assistant.helpers.ffmpeg import check_ffmpeg_version, get_ffmpeg_stream
+from music_assistant.helpers.one_shot_briefing import OneShotMixer
 from music_assistant.models.player_protocol import Delivery, PlayableFormat, PlayerProtocol
 
 if TYPE_CHECKING:
@@ -111,6 +112,8 @@ def real_streams_controller(mass: Any, audio: Any, stubs: Mapping[str, str]) -> 
     """
     ctrl: Any = object.__new__(StreamsController)
     ctrl.mass = mass
+    if isinstance(audio, MagicMock):
+        audio.briefings = OneShotMixer()
     ctrl.audio = audio
     ctrl._item_delivery = ItemDelivery(ctrl)
     ctrl._queue_stream_requests = QueueStreamRequests(ctrl)

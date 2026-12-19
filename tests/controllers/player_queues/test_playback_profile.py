@@ -10,7 +10,7 @@ from unittest.mock import AsyncMock, Mock, patch
 import pytest
 from music_assistant_models.auth import User
 from music_assistant_models.enums import PlaybackState, QueueOption
-from music_assistant_models.errors import InsufficientPermissions, MediaNotFoundError
+from music_assistant_models.errors import InsufficientPermissions, MediaNotFoundError, RateLimited
 from music_assistant_models.media_items import ProviderMapping
 
 from music_assistant.constants import ATTR_PLAY_ACTION_IN_PROGRESS
@@ -118,6 +118,39 @@ async def test_an_empty_resolution_changes_nothing(option: QueueOption) -> None:
     assert data.to_cache() == before
     assert data.items == items
     assert data.userid == owner.user_id
+
+
+async def test_rate_limited_start_keeps_new_queue_and_profile_for_retry() -> None:
+    """A refused start preserves the loaded tracks under the requesting profile."""
+    ctrl, _, requester = _owned()
+    data = ctrl._queue_data["q1"]
+    refusal = RateLimited("Wait", backoff_time=3600)
+    ctrl.play_index.side_effect = refusal
+    with (
+        patch(f"{LOADER}.get_current_user", return_value=requester),
+        pytest.raises(RateLimited) as err,
+    ):
+        await ctrl.play_media("q1", _track("new"), QueueOption.REPLACE)
+    assert err.value is refusal
+    assert data.userid == requester.user_id
+    assert [item.uri for item in data.items] == [_track("new").uri]
+    assert not data.profile_committing
+    ctrl.play_index.assert_awaited_once()
+
+
+async def test_rate_limit_before_start_restores_previous_profile_and_queue() -> None:
+    """A rate limit before the queue is loaded must still roll back the transaction."""
+    ctrl, owner, requester = _owned()
+    data = ctrl._queue_data["q1"]
+    before = data.to_cache()
+    items = list(data.items)
+    ctrl._apply_shuffle = AsyncMock(side_effect=RateLimited("Wait", backoff_time=3600))
+    with patch(f"{LOADER}.get_current_user", return_value=requester), pytest.raises(RateLimited):
+        await ctrl.play_media("q1", _track("new"), QueueOption.REPLACE)
+    assert data.userid == owner.user_id
+    assert data.items == items
+    assert data.to_cache() == before
+    ctrl.play_index.assert_not_awaited()
 
 
 async def test_failed_start_restores_previous_profile_and_queue_metadata() -> None:

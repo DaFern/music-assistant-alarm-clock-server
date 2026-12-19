@@ -31,6 +31,7 @@ from music_assistant_models.errors import (
     MusicAssistantError,
     PlayerUnavailableError,
     ProviderUnavailableError,
+    RateLimited,
     ResourceTemporarilyUnavailable,
     RetriesExhausted,
 )
@@ -1042,20 +1043,25 @@ class QueueLoaderMixin(_PlayerQueuesBase):
         materialized = getattr(getattr(self, "_managed_pool", None), "_materialized", None)
         before = deepcopy(materialized.get(queue_id)) if isinstance(materialized, dict) else None
         container_credits: list[MediaItemType] = []
+        refused_start: RateLimited | None = None
         try:
             with queue_transaction(data):
-                await self._resolve_and_enqueue_media(
-                    queue_id,
-                    media,
-                    option,
-                    radio_mode,
-                    start_item,
-                    sort_field,
-                    sort_direction,
-                    shuffle,
-                    start_position,
-                    container_credits=container_credits,
-                )
+                try:
+                    await self._resolve_and_enqueue_media(
+                        queue_id,
+                        media,
+                        option,
+                        radio_mode,
+                        start_item,
+                        sort_field,
+                        sort_direction,
+                        shuffle,
+                        start_position,
+                        container_credits=container_credits,
+                    )
+                except _StartRateLimited as err:
+                    # Commit the loaded items, their owner and pool together for a later retry.
+                    refused_start = err.refusal
         except BaseException:
             if isinstance(materialized, dict) and self._queue_data.get(queue_id) is data:
                 if before is None:
@@ -1065,6 +1071,8 @@ class QueueLoaderMixin(_PlayerQueuesBase):
             raise
         finally:
             data.profile_committing = False
+        if refused_start is not None:
+            raise refused_start
         with request_priority(RequestPriority.LOW):
             for container in container_credits:
                 self.mass.create_task(
@@ -2023,7 +2031,22 @@ class QueueLoaderMixin(_PlayerQueuesBase):
                 self.logger.exception(
                     "Plugin %s failed to prepare the start of queue %s", plugin.name, queue_id
                 )
-        await self.play_index(queue_id, start_index)
+        data = self._queue_data.get(queue_id)
+        try:
+            await self.play_index(queue_id, start_index)
+        except RateLimited as err:
+            if data is None or not data.profile_committing:
+                raise
+            raise _StartRateLimited(err) from err
+
+
+class _StartRateLimited(Exception):
+    """Distinguish a refused start after enqueue from a rate limit during resolution."""
+
+    def __init__(self, refusal: RateLimited) -> None:
+        """Keep the original provider error and its backoff time."""
+        super().__init__(str(refusal))
+        self.refusal = refusal
 
 
 def _checked_items(items: list[ResolvedItem], allowed: set[str] | None) -> list[ResolvedItem]:

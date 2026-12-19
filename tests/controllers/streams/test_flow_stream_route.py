@@ -124,6 +124,8 @@ async def test_the_flow_stream_carries_the_overlay_of_its_queue(
     flow_audio, mixed_audio = MagicMock(), MagicMock()
     controller.audio.get_queue_flow_stream = MagicMock(return_value=flow_audio)
     controller.audio.get_overlay_mixed_stream = MagicMock(return_value=mixed_audio)
+    wrap = MagicMock()
+    monkeypatch.setattr(controller.audio.briefings, "wrap", wrap)
 
     def _capture_audio_input(**kwargs: Any) -> None:
         seen["audio_input"] = kwargs["audio_input"]
@@ -144,4 +146,5 @@ async def test_the_flow_stream_carries_the_overlay_of_its_queue(
     assert controller.audio.select_flow_pcm_format.call_args.kwargs["overlay_active"] is True
     assert controller._update_audio_processing_context.call_args.kwargs["overlay_enabled"] is True
     controller.audio.get_overlay_mixed_stream.assert_called_once_with(queue, flow_audio, PCM_16)
-    assert seen["audio_input"] is mixed_audio
+    wrap.assert_called_once_with(queue.queue_id, "session-1", mixed_audio, PCM_16)
+    assert seen["audio_input"] is wrap.return_value

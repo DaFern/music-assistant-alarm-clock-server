@@ -11,7 +11,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from music_assistant_models.enums import PlaybackState, PlayerType, RepeatMode
-from music_assistant_models.errors import InvalidDataError
+from music_assistant_models.errors import InvalidDataError, MediaNotFoundError
 from music_assistant_models.media_items import ProviderMapping, Track
 
 from music_assistant.constants import ATTR_ANNOUNCEMENT_IN_PROGRESS
@@ -155,6 +155,7 @@ def alarm() -> Any:  # noqa: PLR0915
         "briefing_test_capabilities",
         "alarm_capabilities",
         "alarm_start",
+        "_alarm_idle",
         "alarm_control",
         "alarm_volume",
         "_alarm_stalled",
@@ -209,6 +210,49 @@ async def test_alarm_start_preserves_queue_attribution(
     assert alarm.data.items[:-1] == previous
     assert alarm.data.items[-1].userid == "listener"
     assert alarm._play_index.await_args.args[1] == alarm.data.items[-1].queue_item_id
+
+
+async def test_alarm_load_failure_releases_only_failed_item(
+    alarm: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A failed stream lookup is recoverable before any speaker dispatch."""
+    monkeypatch.setattr(
+        "music_assistant.controllers.player_queues.controller.get_tts_engines",
+        AsyncMock(return_value=[]),
+    )
+    alarm.queue.state = alarm.player.state.playback_state = PlaybackState.IDLE
+    alarm.queue.ended = False
+    alarm.data.userid = "listener"
+    previous = list(alarm.data.items)
+    alarm.mass.music.get_item_by_uri = AsyncMock(
+        return_value=Track(
+            item_id="42",
+            provider="library",
+            name="Wake up",
+            provider_mappings={
+                ProviderMapping(item_id="42", provider_domain="plex", provider_instance="plex1")
+            },
+        )
+    )
+    alarm._play_index = MethodType(PlayerQueuesController._play_index, alarm)
+    alarm.index_by_id.return_value = len(previous)
+    alarm._open_session.return_value = alarm.data.session_id
+    alarm._load_item = AsyncMock(side_effect=MediaNotFoundError("private details"))
+    result = await alarm.alarm_start(QUEUE, "failed-run", "library://track/42")
+    assert result == {
+        "protocol": 2,
+        "status": "not_started",
+        "reason": "stream_unavailable",
+        "run_id": "failed-run",
+        "released": True,
+        "idle": True,
+    }
+    assert alarm.data.items == previous
+    alarm._end_session.assert_called_once_with(alarm.data, "session")
+    alarm._bind_briefing.assert_not_called()
+    alarm.mass.players.play_media.assert_not_called()
+    alarm._handle_stop.assert_not_awaited()
+    assert alarm.mixer.has_run(QUEUE, "failed-run")
 
 
 async def test_capabilities_advertise_deployed_contract_without_playback(

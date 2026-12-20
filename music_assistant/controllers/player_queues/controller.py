@@ -289,6 +289,10 @@ async def _resolve_audio_source_request(
     return item if isinstance(item, str) else item.uri
 
 
+class _AlarmLoadFailure(Exception):
+    """The selected track failed before any player command was issued."""
+
+
 class PlayerQueuesController(
     QueueLoaderMixin,
     PlaybackTrackerMixin,
@@ -1873,6 +1877,7 @@ class PlayerQueuesController(
         speech_delay: int = 0,
         volume_level: int = 20,
         queue_modes: dict[str, Any] | None = None,
+        idle_only: bool = False,
     ) -> dict[str, Any]:
         """Start a selected library song, optionally with one finite delayed briefing."""
         self._check_player_permission(queue_id)
@@ -1921,9 +1926,12 @@ class PlayerQueuesController(
                 self.mass, run_id, message, tts_engine, language, voice, levels=levels
             )
         try:
-            media = await self.mass.music.get_item_by_uri(track_uri)
+            try:
+                media = await self.mass.music.get_item_by_uri(track_uri)
+            except MediaNotFoundError as err:
+                raise _AlarmLoadFailure("library_missing") from err
             if not isinstance(media, Track) or not media.available:
-                raise InvalidDataError("The selected alarm track is unavailable")  # noqa: TRY301 - roll back leased queue modes
+                raise _AlarmLoadFailure("library_unavailable")
             # Use MA's normal QueueItem builder, but not normal ADD's tail shuffle
             # or queue-source replacement policy. Append to the current live list.
             item = build_queue_item(queue_id, media, userid=self._queue_data[queue_id].userid)
@@ -1931,6 +1939,9 @@ class PlayerQueuesController(
             if player is None:
                 raise PlayerUnavailableError("Alarm player became unavailable")  # noqa: TRY301 - roll back leased queue modes
             queue = self._queue_data[queue_id].queue
+            idle = self._alarm_idle(queue_id)
+            if idle_only and not idle:
+                raise InvalidDataError("Alarm retry requires an idle speaker")
             prior = queue.current_item
             resume = (
                 queue.state == PlaybackState.PLAYING
@@ -1968,9 +1979,42 @@ class PlayerQueuesController(
             if prepared is None:
                 mixer.claim_music_run(queue_id, run_id)
             await self._play_index(
-                queue_id, item.queue_item_id, 0, False, briefing=prepared, briefing_owner=owner
+                queue_id,
+                item.queue_item_id,
+                0,
+                False,
+                briefing=prepared,
+                briefing_owner=owner,
+                idle_alarm=idle,
             )
             return {"protocol": 2, "status": "playing"}
+        except _AlarmLoadFailure as err:
+            mixer.cancel(queue_id, run_id)
+            mixer.reject_run(queue_id, run_id)
+            self.logger.warning("Alarm track failed before playback: %s", err)
+            if dispatch_started:
+                data = self._queue_data[queue_id]
+                if mixer.alarm_segments.get(key) is not owner or not self._alarm_idle(queue_id):
+                    raise InvalidDataError("Alarm queue changed during loading") from err
+                data.queue.index_in_buffer = None
+                self.update_items(
+                    queue_id, [i for i in data.items if i.queue_item_id != owner["item_id"]]
+                )
+                await self._restore_alarm_queue_modes(queue_id, queue_modes)
+                mixer.alarm_segments.pop(key, None)
+            mixer.alarm_releases[queue_id, run_id] = {
+                "protocol": 2,
+                "owned": False,
+                "released": True,
+            }
+            return {
+                "protocol": 2,
+                "status": "not_started",
+                "reason": str(err),
+                "run_id": run_id,
+                "released": True,
+                "idle": self._alarm_idle(queue_id),
+            }
         except BaseException:
             mixer.cancel(queue_id, run_id)
             if not dispatch_started:
@@ -1980,6 +2024,21 @@ class PlayerQueuesController(
         finally:
             if prepared is not None:
                 prepared.source = ""
+
+    def _alarm_idle(self, queue_id: str) -> bool:
+        """Require a standalone idle player and queue for recovery."""
+        player = self.mass.players.get_player(queue_id)
+        return bool(
+            player is not None
+            and player.state.available
+            and self._queue_data[queue_id].queue.state == PlaybackState.IDLE
+            and player.state.playback_state == PlaybackState.IDLE
+            and player.state.active_source in (None, queue_id)
+            and not player.state.active_group
+            and not player.state.synced_to
+            and player.state.type != PlayerType.GROUP
+            and len(player.state.group_members or ()) <= 1
+        )
 
     @api_command("player_queues/alarm_control", required_scope=Scope.QUEUES_CONTROL)
     @handle_play_action
@@ -4074,6 +4133,7 @@ class PlayerQueuesController(
         *,
         briefing: PreparedBriefing | None = None,
         briefing_owner: dict[str, Any] | None = None,
+        idle_alarm: bool = False,
     ) -> None:
         """
         Start playback of the queue at an item, or at the first playable item after it.
@@ -4110,7 +4170,7 @@ class PlayerQueuesController(
             if target_player is None:
                 raise PlayerUnavailableError(f"Player {queue_id} is not available")
             session_id = self._open_session(queue_id, queue_data)
-            if briefing is not None or briefing_owner is not None:
+            if not idle_alarm and (briefing is not None or briefing_owner is not None):
                 await self._bind_briefing(queue_id, session_id, briefing, briefing_owner)
             # handle resume point of audiobook(chapter) or podcast(episode)
             if seek_position is None:
@@ -4137,9 +4197,49 @@ class PlayerQueuesController(
 
             # try to load the item, retry with next item if it fails
             requested_index = index
-            index, queue_item = await self._load_start_item(
-                queue_id, queue_data, requested_index, seek_position, fade_in
-            )
+            if idle_alarm:
+                # Load just the selected track before touching the speaker. Normal
+                # queue exhaustion may skip tracks or stop the player.
+                try:
+                    queue_item = self.get_item(queue_id, index)
+                    if queue_item is None or not queue_item.available:
+                        raise _AlarmLoadFailure("item_unavailable")
+                    try:
+                        await self._load_item(
+                            queue_item, is_start=True, seek_position=seek_position, fade_in=fade_in
+                        )
+                    except (
+                        ResourceTemporarilyUnavailable,
+                        RetriesExhausted,
+                        ProviderStreamLimitError,
+                        RadioStreamRefusedError,
+                    ):
+                        raise
+                    except MediaNotFoundError as err:
+                        reason = (
+                            "source_denied"
+                            if getattr(err, "translation_key", None) == "media_not_available_for_user"
+                            else "stream_unavailable"
+                        )
+                        raise _AlarmLoadFailure(reason) from err
+                    except AudioError as err:
+                        raise _AlarmLoadFailure("audio_error") from err
+                except BaseException:
+                    self._end_session(queue_data, session_id)
+                    raise
+                if (
+                    queue_data.session_id != session_id
+                    or not self._alarm_idle(queue_id)
+                    or self.get_item(queue_id, index) is not queue_item
+                ):
+                    self._end_session(queue_data, session_id)
+                    raise InvalidDataError("Alarm player changed during loading")
+                await self._bind_briefing(queue_id, session_id, briefing, briefing_owner)
+                self._make_start_item_current(queue_id, queue_data, index, queue_item, 0)
+            else:
+                index, queue_item = await self._load_start_item(
+                    queue_id, queue_data, requested_index, seek_position, fade_in
+                )
             # from its start the item plays anew; a start further in is a seek or a resume of
             # the playback it was in
             if index != requested_index or not seek_position:

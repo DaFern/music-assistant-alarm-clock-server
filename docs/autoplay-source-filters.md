@@ -1,11 +1,11 @@
 # Autoplay source filters
 
-Open **Settings → System → Player Queues → Autoplay** and enable **Autoplay source filters**.
-Nothing changes until the switch is enabled and at least one Music Assistant username is listed.
+Open **Settings → Players → Playback → Autoplay** and turn on **Enable Autoplay source filters**.
+Choose the users and any sources you want to filter, then save. Leaving the user
+selection empty turns off filtering for everyone.
 
-- **Filter Autoplay for usernames**: comma-separated account usernames from User management.
-- **Sources excluded from Autoplay**: comma-separated Music Assistant source instance IDs or unique
-  source names from Music sources. Use IDs if names match another source or include a comma.
+- **Filter Autoplay for users**: select Music Assistant accounts by display name and username.
+- **Sources excluded from Autoplay**: select the music sources to skip for those accounts.
 - **Seasonal Autoplay sources**: the full music sources eligible to mix into regular recommendations.
   Keep the source's normal library-track sync enabled. No playlist is created or maintained.
 - **Season first day**, **Season last day**, **Season timezone**: annual inclusive MM-DD dates and an
@@ -14,6 +14,13 @@ Nothing changes until the switch is enabled and at least one Music Assistant use
 - **One seasonal track every N tracks**: an upper limit on the seasonal share when filling a queue.
   For example, 8 adds at most one seasonal track after every seven regular tracks. If there aren't
   enough regular tracks, seasonal tracks do not take over the queue.
+
+Existing usernames, source IDs and unique source names appear as selections. **Unmatched**
+entries stay selected until you remove them. If two sources share a name, choose the
+one with the right instance ID and deselect the unmatched name. Editing a source picker
+saves the matching instance IDs, so a subsequent source rename keeps the selection.
+The stored format remains comma-separated text. Source names can contain commas because
+the picker saves IDs, but usernames containing commas cannot be selected.
 
 ## Which selections are filtered?
 

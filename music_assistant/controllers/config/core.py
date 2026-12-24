@@ -19,6 +19,11 @@ from music_assistant.constants import (
     CONFIGURABLE_CORE_CONTROLLERS,
     DEFAULT_CORE_CONFIG_ENTRIES,
 )
+from music_assistant.controllers.config.autoplay import (
+    autoplay_choices,
+    autoplay_storage_values,
+    populate_autoplay_pickers,
+)
 from music_assistant.controllers.config.constants import _ConfigValueT
 from music_assistant.controllers.config.helpers import (
     _mask_encrypted,
@@ -182,6 +187,18 @@ class CoreConfigMixin:
         return await self._resolve_core_config_entries(domain, result)
 
     @api_command("config/core/save", required_scope=Scope.CONFIG_CORE_WRITE)
+    async def save_core_config_for_api(
+        self, domain: str, values: dict[str, ConfigValueType]
+    ) -> CoreConfig:
+        """Save settings and return the same picker values the form reads."""
+        if domain != CONF_PLAYER_QUEUES:
+            return await self.save_core_config(domain, values)
+        _reject_encrypted_values(values)
+        choices = await autoplay_choices(self.mass)
+        config = await self.save_core_config(domain, autoplay_storage_values(values))
+        populate_autoplay_pickers(config.values.values(), choices)
+        return config
+
     async def save_core_config(
         self,
         domain: str,
@@ -316,6 +333,8 @@ class CoreConfigMixin:
         # populate the global autoplay playlist dropdown for the UI here (not in get_core_config),
         # so the config value/parse path stays free of a library lookup
         playlist_options = await self.mass.config._library_playlist_options()
+        entries = list(entries)
+        populate_autoplay_pickers(entries, await autoplay_choices(self.mass))
         for entry in entries:
             if entry.key == CONF_AUTOPLAY_PLAYLIST:
                 entry.options = playlist_options

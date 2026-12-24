@@ -37,16 +37,25 @@
       "description": "Apply these rules only to music automatically added for selected users. Direct playback is unaffected."
     },
     "autoplay_filter_users": {
-      "label": "Filter Autoplay for usernames",
-      "description": "Comma-separated Music Assistant usernames, not display names. Leaving this blank applies no filters."
+      "label": "Filter Autoplay for users",
+      "description": "Choose the Music Assistant accounts these rules apply to. Leave empty to apply no filters.",
+      "options": {
+        "no_choices": "No users available"
+      }
     },
     "autoplay_excluded_sources": {
       "label": "Sources excluded from Autoplay",
-      "description": "Comma-separated source instance IDs or unique names from Settings → Music sources. Exclusions take precedence over seasonal rules."
+      "description": "Choose music sources to exclude. Exclusions take precedence over seasonal rules.",
+      "options": {
+        "no_choices": "No music sources available"
+      }
     },
     "autoplay_seasonal_sources": {
       "label": "Seasonal Autoplay sources",
-      "description": "Comma-separated source instance IDs or unique names. The entire source is used; no playlist is needed."
+      "description": "Choose music sources to mix in during the season. Each entire source is eligible; no playlist is needed.",
+      "options": {
+        "no_choices": "No music sources available"
+      }
     },
     "autoplay_season_start": {
       "label": "Season first day",

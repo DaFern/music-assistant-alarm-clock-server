@@ -884,7 +884,7 @@ class QueueLoaderMixin(_PlayerQueuesBase):
             await self._fill_autoplay_similar_artist(queue_id)
             return
         owner = get_current_user()
-        policy = self._autoplay.source_filters(owner.username) if owner else SourceFilters()
+        policy = self._autoplay.source_filters(owner) if owner else SourceFilters()
         if not queue_data.enqueued_media_items:
             # the music refill needs what the user enqueued as its seed
             return
@@ -958,7 +958,7 @@ class QueueLoaderMixin(_PlayerQueuesBase):
         """Append a similar artist's tracks, picked the same way as playing that artist."""
         queue_data = self._queue_data[queue_id]
         owner = get_current_user()
-        policy = self._autoplay.source_filters(owner.username) if owner else SourceFilters()
+        policy = self._autoplay.source_filters(owner) if owner else SourceFilters()
         queue = queue_data.queue
         queue_items: list[QueueItem] = []
         try:

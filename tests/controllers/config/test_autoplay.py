@@ -13,6 +13,7 @@ from music_assistant_models.enums import ProviderType
 from music_assistant_models.errors import InvalidDataError
 
 from music_assistant.constants import CONF_PLAYER_QUEUES
+from music_assistant.controllers.player_queues.autoplay import Autoplay
 from music_assistant.controllers.player_queues.autoplay_filters import (
     CONF_AUTOPLAY_EXCLUDED_SOURCES as EXCLUDED,
 )
@@ -30,7 +31,13 @@ from music_assistant.controllers.webserver.websocket_client import WebsocketClie
 from music_assistant.helpers.json import json_loads
 
 if TYPE_CHECKING:
+    from music_assistant_models.config_entries import ConfigValueType
+
     from music_assistant import MusicAssistant
+
+SELECTOR = "autoplay_edit_user"
+FIRST = "autoplay_profile:1:"
+SECOND = "autoplay_profile:2:"
 
 
 def _source(instance: str, name: str, *, enabled: bool = True) -> ProviderConfig:
@@ -44,8 +51,9 @@ def _source(instance: str, name: str, *, enabled: bool = True) -> ProviderConfig
     )
 
 
-async def test_picker_roundtrip(mass: MusicAssistant, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Show legacy selections, change only the submitted fields and keep the runtime schema."""
+def _picker_choices(
+    mass: MusicAssistant, monkeypatch: pytest.MonkeyPatch
+) -> tuple[AsyncMock, AsyncMock, ProviderConfig]:
     set_current_user(User("1", "alpha", UserRole.ADMIN, display_name="Alice"))
     users = AsyncMock(
         return_value=[
@@ -68,6 +76,12 @@ async def test_picker_roundtrip(mass: MusicAssistant, monkeypatch: pytest.Monkey
     )
     monkeypatch.setattr(mass.webserver.auth, "list_users", users)
     monkeypatch.setattr(mass.config, "get_provider_configs", providers)
+    return users, providers, kids
+
+
+async def test_picker_roundtrip(mass: MusicAssistant, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Show legacy selections, change only the submitted fields and keep the runtime schema."""
+    users, providers, kids = _picker_choices(mass, monkeypatch)
     raw = mass.config.get_raw_core_config_value
     for key, text in ((USERS, " ALPHA, beta "), (EXCLUDED, "kids, S1, Mix"), (SEASONAL, "s2, Old")):
         mass.config.set_raw_core_config_value(CONF_PLAYER_QUEUES, key, text)
@@ -78,25 +92,39 @@ async def test_picker_roundtrip(mass: MusicAssistant, monkeypatch: pytest.Monkey
     form = await mass.config.get_core_config_for_api(CONF_PLAYER_QUEUES)
     providers.assert_awaited_once_with(provider_type=ProviderType.MUSIC)
     fields = form.to_dict()["values"]
-    for key in (USERS, EXCLUDED, SEASONAL):
+    assert USERS not in fields
+    assert not fields[SELECTOR].get("multi_value")
+    assert not fields[SELECTOR].get("depends_on")
+    assert fields[SELECTOR]["value"] == "1"
+    assert [o["title"] for o in fields[SELECTOR]["options"]] == [
+        "Alice (alpha)",
+        "beta",
+        "two,users",
+    ]
+    assert fields["autoplay_profile:4:" + EXCLUDED]["value"] == []
+    assert not mass.config.get("autoplay_profiles")
+    for key in (FIRST + EXCLUDED, FIRST + SEASONAL):
         assert fields[key]["multi_value"]
         assert fields[key]["default_value"] == []
-        assert fields[key]["depends_on"] == ENABLED
-    assert fields[USERS]["value"] == ["alpha", "beta"]
-    assert [o["title"] for o in fields[USERS]["options"]] == ["Alice (alpha)", "beta"]
-    assert fields[EXCLUDED]["value"] == ["s1", "Mix"]
-    assert {o["value"]: o["title"] for o in fields[EXCLUDED]["options"]} == {
+        assert fields[key]["depends_on"] == FIRST + ENABLED
+    assert fields[FIRST + EXCLUDED]["value"] == ["s1", "Mix"]
+    assert fields[SECOND + EXCLUDED]["value"] == ["s1", "Mix"]
+    assert {o["value"]: o["title"] for o in fields[FIRST + EXCLUDED]["options"]} == {
         "s1": "Kids",
         "s2": "Winter, holidays",
         "s3": "Mix (s3)",
         "s4": "Mix (s4)",
         "Mix": "Unmatched: Mix",
     }
-    assert fields[SEASONAL]["value"] == ["s2", "Old"]
-    assert fields[SEASONAL]["options"][-1]["title"] == "Unmatched: Old"
+    assert fields[FIRST + SEASONAL]["value"] == ["s2", "Old"]
+    assert fields[FIRST + SEASONAL]["options"][-1]["title"] == "Unmatched: Old"
     save = mass.config.save_core_config_for_api
-    await save(CONF_PLAYER_QUEUES, {ENABLED: True})
+    await save(CONF_PLAYER_QUEUES, {FIRST + ENABLED: True})
     assert raw(CONF_PLAYER_QUEUES, EXCLUDED) == "kids, S1, Mix"
+    profile = mass.config.get("autoplay_profiles/1")
+    assert profile[EXCLUDED] == "kids, S1, Mix"
+    assert profile[SEASONAL] == "s2, Old"
+    assert mass.config.get("autoplay_profiles/2") is None
     client = WebsocketClientHandler(
         mass.webserver, make_mocked_request("GET", "/ws", app=web.Application())
     )
@@ -105,7 +133,7 @@ async def test_picker_roundtrip(mass: MusicAssistant, monkeypatch: pytest.Monkey
         command="config/core/save",
         args={
             "domain": CONF_PLAYER_QUEUES,
-            "values": {EXCLUDED: ["s1", "s4"], SEASONAL: ["Old", "s2"]},
+            "values": {FIRST + EXCLUDED: ["s1", "s4"], FIRST + SEASONAL: ["Old", "s2"]},
         },
     )
     await client._run_handler(mass.command_handlers[message.command], message)
@@ -113,29 +141,70 @@ async def test_picker_roundtrip(mass: MusicAssistant, monkeypatch: pytest.Monkey
     assert reply is not None
     saved = json_loads(reply)["result"]["values"]
     assert raw(CONF_PLAYER_QUEUES, USERS) == " ALPHA, beta "
-    assert raw(CONF_PLAYER_QUEUES, EXCLUDED) == "s1, s4"
-    assert raw(CONF_PLAYER_QUEUES, SEASONAL) == "Old, s2"
-    assert saved[EXCLUDED]["value"] == ["s1", "s4"]
+    assert raw(CONF_PLAYER_QUEUES, EXCLUDED) == "kids, S1, Mix"
+    assert mass.config.get("autoplay_profiles/1")[SEASONAL] == "Old, s2"
+    assert saved[FIRST + EXCLUDED]["value"] == ["s1", "s4"]
+    assert saved[SECOND + EXCLUDED]["value"] == ["s1", "Mix"]
     kids.name = "Renamed"
     reopened = await mass.config.get_core_config_for_api(CONF_PLAYER_QUEUES)
-    assert reopened.values[EXCLUDED].value == ["s1", "s4"]
-    internal = await mass.config.get_core_config(CONF_PLAYER_QUEUES)
-    assert internal.values[EXCLUDED].value == "s1, s4"
+    assert reopened.values[FIRST + EXCLUDED].value == ["s1", "s4"]
+    await save(CONF_PLAYER_QUEUES, {FIRST + EXCLUDED: [], FIRST + SEASONAL: None})
+    assert mass.config.get("autoplay_profiles/1")[EXCLUDED] == ""
+    assert mass.config.get("autoplay_profiles/1")[SEASONAL] == ""
 
 
-async def test_picker_resets_and_legacy_saves(mass: MusicAssistant) -> None:
-    """Accept old clients and picker clears without splitting a username into two accounts."""
+async def test_independent_profiles(mass: MusicAssistant, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Copy on edit, including explicit off, with no coupling to the editing account."""
+    first = User("1", "alpha", UserRole.USER)
+    second = User("2", "beta", UserRole.ADMIN)
+    third = User("3", "other", UserRole.USER)
+    set_current_user(second)
+    monkeypatch.setattr(
+        mass.webserver.auth, "list_users", AsyncMock(return_value=[first, second, third])
+    )
+    monkeypatch.setattr(
+        mass.config, "get_provider_configs", AsyncMock(return_value=[_source("p2", "Kids")])
+    )
+    for key, value in (
+        (USERS, "alpha, BETA"),
+        (ENABLED, True),
+        (EXCLUDED, "p1"),
+        ("autoplay_season_interval", 4),
+    ):
+        mass.config.set_raw_core_config_value(CONF_PLAYER_QUEUES, key, value)
     save = mass.config.save_core_config_for_api
-    raw = mass.config.get_raw_core_config_value
-    await save(CONF_PLAYER_QUEUES, {SEASONAL: "s2", EXCLUDED: "s1"})
-    await save(CONF_PLAYER_QUEUES, {USERS: ["beta"], SEASONAL: [], EXCLUDED: None})
-    assert raw(CONF_PLAYER_QUEUES, USERS) == "beta"
-    assert not raw(CONF_PLAYER_QUEUES, SEASONAL)
-    assert raw(CONF_PLAYER_QUEUES, EXCLUDED) is None
-    await save(CONF_PLAYER_QUEUES, {USERS: "alpha, beta"})
-    with pytest.raises(InvalidDataError):
-        await save(CONF_PLAYER_QUEUES, {USERS: ["invalid,user"]})
-    assert raw(CONF_PLAYER_QUEUES, USERS) == "alpha, beta"
+    policy = Autoplay(mass.player_queues).source_filters
+    result = await save(CONF_PLAYER_QUEUES, {"autoplay_mode": "auto"})
+    assert result.values[SELECTOR].value == "2"
+    assert mass.config.get("autoplay_profiles") is None
+    assert policy(first).excluded == policy(second).excluded == {"p1"}
+    assert not policy(third).excluded
+    await save(CONF_PLAYER_QUEUES, {FIRST + ENABLED: False})
+    assert not policy(first).excluded
+    assert policy(second).excluded == {"p1"}
+    assert mass.config.get("autoplay_profiles/2") is None
+    await save(
+        CONF_PLAYER_QUEUES, {SECOND + EXCLUDED: ["p2"], SECOND + "autoplay_season_interval": 6}
+    )
+    second.username = "renamed"
+    await save(CONF_PLAYER_QUEUES, {FIRST + ENABLED: True})
+    assert policy(first).excluded == {"p1"}
+    assert policy(first).interval == 4
+    assert policy(second).excluded == {"p2"}
+    assert policy(second).interval == 6
+    assert not policy(third).excluded
+    before = mass.config.get("autoplay_profiles/1").copy()
+    invalid_edits: list[dict[str, ConfigValueType]] = [
+        {FIRST + ENABLED: False, SECOND + ENABLED: False},
+        {FIRST + EXCLUDED: ["hidden"]},
+        {FIRST + "autoplay_season_interval": 26},
+        {"autoplay_profile:missing:" + ENABLED: True},
+        {USERS: ["alpha"]},
+    ]
+    for invalid in invalid_edits:
+        with pytest.raises(InvalidDataError):
+            await save(CONF_PLAYER_QUEUES, invalid)
+    assert mass.config.get("autoplay_profiles/1") == before
 
 
 async def test_picker_visibility(mass: MusicAssistant, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -148,10 +217,13 @@ async def test_picker_visibility(mass: MusicAssistant, monkeypatch: pytest.Monke
     config = await mass.config.get_core_config_for_api(CONF_PLAYER_QUEUES)
     users.assert_not_awaited()
     providers.assert_not_awaited()
-    assert not config.values[USERS].options
+    assert USERS not in config.values
+    assert SELECTOR not in config.values
+    with pytest.raises(InvalidDataError):
+        await mass.config.save_core_config_for_api(CONF_PLAYER_QUEUES, {FIRST + ENABLED: True})
     set_current_user(User("1", "alpha", UserRole.ADMIN))
+    users.return_value = [User("1", "alpha", UserRole.ADMIN)]
     entries = await mass.config.get_core_config_entries(CONF_PLAYER_QUEUES)
-    for entry in entries:
-        if entry.key in (USERS, EXCLUDED, SEASONAL):
-            assert entry.multi_value
-            assert entry.options[0].disabled
+    by_key = {entry.key: entry for entry in entries}
+    assert by_key[SELECTOR].value == "1"
+    assert by_key[FIRST + EXCLUDED].options[0].disabled

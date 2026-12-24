@@ -22,15 +22,10 @@ from music_assistant_models.media_items import Artist, Playlist, Track
 
 from music_assistant.constants import CONF_PLAYER_QUEUES, CONF_VALUE_GLOBAL
 from music_assistant.controllers.player_queues.autoplay_filters import (
-    CONF_AUTOPLAY_EXCLUDED_SOURCES,
-    CONF_AUTOPLAY_FILTER_USERS,
     CONF_AUTOPLAY_FILTERS_ENABLED,
-    CONF_AUTOPLAY_SEASON_END,
-    CONF_AUTOPLAY_SEASON_INTERVAL,
-    CONF_AUTOPLAY_SEASON_START,
     CONF_AUTOPLAY_SEASON_TIMEZONE,
-    CONF_AUTOPLAY_SEASONAL_SOURCES,
     SourceFilters,
+    autoplay_profile,
 )
 from music_assistant.controllers.player_queues.constants import (
     CONF_AUTOPLAY_MODE,
@@ -39,6 +34,7 @@ from music_assistant.controllers.player_queues.constants import (
 from music_assistant.helpers.datetime import utc
 
 if TYPE_CHECKING:
+    from music_assistant_models.auth import User
     from music_assistant_models.config_entries import ConfigValueType
     from music_assistant_models.player_queue import PlayerQueue
 
@@ -104,28 +100,15 @@ class Autoplay:
         except ValueError:
             return AutoplayMode.AUTO
 
-    def source_filters(self, username: str | None) -> SourceFilters:
+    def source_filters(self, owner: User) -> SourceFilters:
         """Read settings for the owner of the refilling queue."""
-        if not username:
+        values = autoplay_profile(self.mass, owner)
+        if values[CONF_AUTOPLAY_FILTERS_ENABLED] is not True:
             return SourceFilters()
-        get = self.mass.config.get_raw_core_config_value
-        if get(CONF_PLAYER_QUEUES, CONF_AUTOPLAY_FILTERS_ENABLED) is not True:
-            return SourceFilters()
-        keys = (
-            CONF_AUTOPLAY_FILTERS_ENABLED,
-            CONF_AUTOPLAY_FILTER_USERS,
-            CONF_AUTOPLAY_EXCLUDED_SOURCES,
-            CONF_AUTOPLAY_SEASONAL_SOURCES,
-            CONF_AUTOPLAY_SEASON_START,
-            CONF_AUTOPLAY_SEASON_END,
-            CONF_AUTOPLAY_SEASON_TIMEZONE,
-            CONF_AUTOPLAY_SEASON_INTERVAL,
-        )
-        values = {key: get(CONF_PLAYER_QUEUES, key) for key in keys}
         if not values[CONF_AUTOPLAY_SEASON_TIMEZONE]:
             values[CONF_AUTOPLAY_SEASON_TIMEZONE] = "UTC"
         sources = {source.instance_id: source.name for source in self.mass.music.providers}
-        return SourceFilters.from_settings(values, username, sources, utc())
+        return SourceFilters.from_profile(values, sources, utc())
 
     async def normal_source_tracks(self, tracks: list[Track], policy: SourceFilters) -> list[Track]:
         """Filter regular candidates, including similar tracks returned outside the database."""

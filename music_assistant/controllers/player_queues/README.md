@@ -517,6 +517,11 @@ Two refill paths share the same "running low" trigger:
   there is none. Radio stations and live sources have no natural end and a sound effect is a
   one-off, so Autoplay does not apply to them at all.
 
+Music Autoplay and both Infinite Mix variants read the playback owner's source rules from
+`autoplay_profiles/<user_id>`. Until that account's first filter edit, `autoplay_filters.py`
+uses the old shared settings for listed usernames and disabled defaults for everyone else.
+The settings form's account selector is local to the editor and never controls a queue.
+
 Every item Autoplay appends is marked `added_by_autoplay`, so clients can show Autoplay's picks
 apart from the user's own; the items of a dynamic source are not marked, as there the mix is what
 the user chose. What the user picks plays before Autoplay's picks: an *add* goes in front of the

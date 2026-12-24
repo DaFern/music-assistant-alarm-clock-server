@@ -288,7 +288,7 @@ class ManagedPool:
         """Read the playback owner's policy only for built-in Infinite Mix generation."""
         owner = get_current_user()
         if owner and userid and owner.user_id == userid and any(map(infinite_mix_id, sources)):
-            return self.queues._autoplay.source_filters(owner.username)
+            return self.queues._autoplay.source_filters(owner)
         return SourceFilters()
 
     def forget(self, queue_id: str) -> None:

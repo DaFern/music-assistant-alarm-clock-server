@@ -1,11 +1,12 @@
 # Autoplay source filters
 
-Open **Settings → Players → Playback → Autoplay** and turn on **Enable Autoplay source filters**.
-Choose the users and any sources you want to filter, then save. Leaving the user
-selection empty turns off filtering for everyone.
+Open **Settings → Players → Playback → Autoplay**. **Editing user** opens on your own
+Music Assistant account. Pick an account, turn on **Enable Autoplay source filters**
+and save its rules. Save or undo filter edits before switching accounts. Choosing an
+account only changes the form, never the playback owner. Turn the switch off to disable
+filtering for just that account.
 
-- **Filter Autoplay for users**: select Music Assistant accounts by display name and username.
-- **Sources excluded from Autoplay**: select the music sources to skip for those accounts.
+- **Sources excluded from Autoplay**: select the music sources to skip for this account.
 - **Seasonal Autoplay sources**: the full music sources eligible to mix into regular recommendations.
   Keep the source's normal library-track sync enabled. No playlist is created or maintained.
 - **Season first day**, **Season last day**, **Season timezone**: annual inclusive MM-DD dates and an
@@ -15,12 +16,17 @@ selection empty turns off filtering for everyone.
   For example, 8 adds at most one seasonal track after every seven regular tracks. If there aren't
   enough regular tracks, seasonal tracks do not take over the queue.
 
-Existing usernames, source IDs and unique source names appear as selections. **Unmatched**
+Previously selected usernames inherit the shared settings until their first filter edit.
+Each first save copies that account's full settings under its stable account ID. Other
+accounts start with filtering off. Opening the page or editing unrelated settings does
+not create a copy.
+
+Existing source IDs and unique source names appear as selections. **Unmatched**
 entries stay selected until you remove them. If two sources share a name, choose the
 one with the right instance ID and deselect the unmatched name. Editing a source picker
 saves the matching instance IDs, so a subsequent source rename keeps the selection.
-The stored format remains comma-separated text. Source names can contain commas because
-the picker saves IDs, but usernames containing commas cannot be selected.
+Source selections are stored as comma-separated text. Both account and source names
+can contain commas because the editor uses IDs.
 
 ## Which selections are filtered?
 

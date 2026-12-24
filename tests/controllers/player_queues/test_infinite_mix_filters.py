@@ -112,6 +112,35 @@ async def test_sparse_recency_fallback_and_restored_refill(mix: str) -> None:
         assert all(item.userid == OWNER.user_id for item in restored.items)
 
 
+async def test_saved_owner_profile_wins_over_legacy_and_viewer_after_restore() -> None:
+    """A saved profile reverses the legacy exclusion, even when another user refills."""
+    tracks = [_track("1", "library", "p1"), _track("2", "library", "p2")]
+    ctrl = _rig(tracks)
+    profiles = {
+        "autoplay_profiles/one": {
+            "autoplay_filters_enabled": True,
+            "autoplay_excluded_sources": "p1",
+        },
+        "autoplay_profiles/two": {
+            "autoplay_filters_enabled": True,
+            "autoplay_excluded_sources": "p2",
+        },
+    }
+    ctrl.mass.config.get.side_effect = profiles.get
+    with user_auth_context(OWNER):
+        await ctrl._handle_play_media("q1", _playlist(INFINITE_MIX), QueueOption.REPLACE)
+    assert _ids(ctrl) == ["2"]
+    data = ctrl._queue_data["q1"]
+    restored = PlayerQueueData.from_cache(data.to_cache(), data.items_to_cache())
+    ctrl._queue_data["q1"] = restored
+    ctrl.get.return_value = restored.queue
+    ctrl._managed_pool = ManagedPool(ctrl)
+    tracks.extend([_track("3", "library", "p1"), _track("4", "library", "p2")])
+    with user_auth_context(VIEWER):
+        await ctrl._fill_dynamic_tracks("q1")
+    assert _ids(ctrl) == ["2", "4"]
+
+
 @pytest.mark.parametrize(("day", "hour", "inside"), [(4, 22, False), (4, 23, True)])
 async def test_pacing_spans_small_batches_and_season_boundary(
     day: int, hour: int, inside: bool

@@ -34,11 +34,11 @@
     },
     "autoplay_filters_enabled": {
       "label": "Enable Autoplay source filters",
-      "description": "Apply these rules only to music automatically added for selected users. Direct playback is unaffected."
+      "description": "Filter music added by Autoplay and Infinite Mix for this account. Direct playback is unaffected."
     },
     "autoplay_filter_users": {
-      "label": "Filter Autoplay for users",
-      "description": "Choose the Music Assistant accounts these rules apply to. Leave empty to apply no filters.",
+      "label": "Editing user",
+      "description": "Choose whose filters to edit. Save or undo your changes before switching accounts. Playback always uses the queue owner’s settings.",
       "options": {
         "no_choices": "No users available"
       }

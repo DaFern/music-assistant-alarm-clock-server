@@ -21,8 +21,7 @@ from music_assistant.constants import (
 )
 from music_assistant.controllers.config.autoplay import (
     autoplay_choices,
-    autoplay_storage_values,
-    populate_autoplay_pickers,
+    save_autoplay_edit,
 )
 from music_assistant.controllers.config.constants import _ConfigValueT
 from music_assistant.controllers.config.helpers import (
@@ -75,7 +74,8 @@ class CoreConfigMixin:
         :param domain: The core controller domain.
         """
         config = await self.get_core_config(domain)
-        await self._populate_dynamic_options(domain, config.values.values())
+        entries = await self._populate_dynamic_options(domain, config.values.values())
+        config.values = {entry.key: entry for entry in entries}
         return config
 
     async def get_core_config(self, domain: str) -> CoreConfig:
@@ -195,8 +195,17 @@ class CoreConfigMixin:
             return await self.save_core_config(domain, values)
         _reject_encrypted_values(values)
         choices = await autoplay_choices(self.mass)
-        config = await self.save_core_config(domain, autoplay_storage_values(values))
-        populate_autoplay_pickers(config.values.values(), choices)
+        global_values = values.copy()
+        edit = choices.extract_edit(self.mass, global_values)
+        config = (
+            await self.save_core_config(domain, global_values)
+            if global_values
+            else await self.get_core_config(domain)
+        )
+        if edit:
+            save_autoplay_edit(self.mass, *edit)
+        entries = choices.entries(self.mass, config.values.values())
+        config.values = {entry.key: entry for entry in entries}
         return config
 
     async def save_core_config(
@@ -318,10 +327,12 @@ class CoreConfigMixin:
     ) -> list[ConfigEntry]:
         """Append the server default entries, resolve dynamic options and stamp the owner."""
         all_entries = list(entries + DEFAULT_CORE_CONFIG_ENTRIES)
-        await self._populate_dynamic_options(domain, all_entries)
+        all_entries = await self._populate_dynamic_options(domain, all_entries)
         return _with_translation_owner(all_entries, f"core.{domain}")
 
-    async def _populate_dynamic_options(self, domain: str, entries: Iterable[ConfigEntry]) -> None:
+    async def _populate_dynamic_options(
+        self, domain: str, entries: Iterable[ConfigEntry]
+    ) -> list[ConfigEntry]:
         """
         Fill the options of the entries that are only resolved for the UI.
 
@@ -329,12 +340,12 @@ class CoreConfigMixin:
         :param entries: The config entries of that core controller.
         """
         if domain != CONF_PLAYER_QUEUES:
-            return
+            return list(entries)
         # populate the global autoplay playlist dropdown for the UI here (not in get_core_config),
         # so the config value/parse path stays free of a library lookup
         playlist_options = await self.mass.config._library_playlist_options()
-        entries = list(entries)
-        populate_autoplay_pickers(entries, await autoplay_choices(self.mass))
+        entries = (await autoplay_choices(self.mass)).entries(self.mass, entries)
         for entry in entries:
             if entry.key == CONF_AUTOPLAY_PLAYLIST:
                 entry.options = playlist_options
+        return entries

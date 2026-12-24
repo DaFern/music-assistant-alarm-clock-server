@@ -8,8 +8,15 @@ from datetime import date, datetime
 from typing import TYPE_CHECKING
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from music_assistant.constants import CONF_PLAYER_QUEUES
+
 if TYPE_CHECKING:
     from collections.abc import Iterable, Mapping, Sequence
+
+    from music_assistant_models.auth import User
+    from music_assistant_models.config_entries import ConfigValueType
+
+    from music_assistant import MusicAssistant
 
 CONF_AUTOPLAY_FILTERS_ENABLED = "autoplay_filters_enabled"
 CONF_AUTOPLAY_FILTER_USERS = "autoplay_filter_users"
@@ -20,6 +27,32 @@ CONF_AUTOPLAY_SEASON_END = "autoplay_season_end"
 CONF_AUTOPLAY_SEASON_TIMEZONE = "autoplay_season_timezone"
 CONF_AUTOPLAY_SEASON_INTERVAL = "autoplay_season_interval"
 DEFAULT_SEASON_INTERVAL = 8
+PROFILE_ROOT = "autoplay_profiles"
+FILTER_DEFAULTS: dict[str, ConfigValueType] = {
+    CONF_AUTOPLAY_FILTERS_ENABLED: False,
+    CONF_AUTOPLAY_EXCLUDED_SOURCES: "",
+    CONF_AUTOPLAY_SEASONAL_SOURCES: "",
+    CONF_AUTOPLAY_SEASON_START: "",
+    CONF_AUTOPLAY_SEASON_END: "",
+    CONF_AUTOPLAY_SEASON_TIMEZONE: "UTC",
+    CONF_AUTOPLAY_SEASON_INTERVAL: DEFAULT_SEASON_INTERVAL,
+}
+
+
+def autoplay_profile(mass: MusicAssistant, owner: User) -> dict[str, ConfigValueType]:
+    """Read an independent profile, inheriting legacy rules only until the first edit."""
+    profile = mass.config.get(f"{PROFILE_ROOT}/{owner.user_id}")
+    if isinstance(profile, dict):
+        return {**FILTER_DEFAULTS, **profile}
+    get = mass.config.get_raw_core_config_value
+    if owner.username.casefold() not in split_setting(
+        get(CONF_PLAYER_QUEUES, CONF_AUTOPLAY_FILTER_USERS)
+    ):
+        return FILTER_DEFAULTS.copy()
+    return {
+        key: default if (value := get(CONF_PLAYER_QUEUES, key)) is None else value
+        for key, default in FILTER_DEFAULTS.items()
+    }
 
 
 def split_setting(value: object) -> frozenset[str]:
@@ -85,6 +118,15 @@ class SourceFilters:
             or not username
             or username.casefold() not in split_setting(settings.get(CONF_AUTOPLAY_FILTER_USERS))
         ):
+            return cls()
+        return cls.from_profile(settings, sources, now)
+
+    @classmethod
+    def from_profile(
+        cls, settings: Mapping[str, object], sources: Mapping[str, str], now: datetime
+    ) -> SourceFilters:
+        """Resolve the rules already selected for one playback account."""
+        if settings.get(CONF_AUTOPLAY_FILTERS_ENABLED) is not True:
             return cls()
         excluded = source_ids(settings.get(CONF_AUTOPLAY_EXCLUDED_SOURCES), sources)
         seasonal = source_ids(settings.get(CONF_AUTOPLAY_SEASONAL_SOURCES), sources) - excluded

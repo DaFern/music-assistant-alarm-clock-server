@@ -207,6 +207,34 @@ async def test_independent_profiles(mass: MusicAssistant, monkeypatch: pytest.Mo
     assert mass.config.get("autoplay_profiles/1") == before
 
 
+async def test_dynamic_profile(mass: MusicAssistant, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep the fixed interval and validate partial edits against this account only."""
+    _picker_choices(mass, monkeypatch)
+    save = mass.config.save_core_config_for_api
+    dynamic = "autoplay_season_dynamic"
+    start = "autoplay_season_interval_start"
+    end = "autoplay_season_interval_end"
+    fixed = "autoplay_season_interval"
+    mass.config.set("autoplay_profiles/1", {ENABLED: True, fixed: 5})
+    config = await mass.config.get_core_config_for_api(CONF_PLAYER_QUEUES)
+    assert config.values[FIRST + dynamic].value is False
+    assert config.values[FIRST + start].value == 12
+    assert config.values[FIRST + end].value == 3
+    result = await save(
+        CONF_PLAYER_QUEUES, {FIRST + dynamic: True, FIRST + start: 20, FIRST + end: 7}
+    )
+    assert result.values[FIRST + dynamic].value is True
+    assert result.values[SECOND + dynamic].value is False
+    assert result.values[SECOND + start].value == 12
+    for invalid in ({start: 7}, {end: 21}, {start: 26}, {end: 1}, {dynamic: 1}):
+        with pytest.raises(InvalidDataError):
+            await save(CONF_PLAYER_QUEUES, {FIRST + key: value for key, value in invalid.items()})
+    result = await save(CONF_PLAYER_QUEUES, {FIRST + dynamic: False})
+    assert result.values[FIRST + fixed].value == 5
+    assert result.values[FIRST + start].value == 20
+    assert result.values[FIRST + end].value == 7
+
+
 async def test_picker_visibility(mass: MusicAssistant, monkeypatch: pytest.MonkeyPatch) -> None:
     """Don't enumerate accounts or providers on behalf of read-only callers."""
     users = AsyncMock(return_value=[])

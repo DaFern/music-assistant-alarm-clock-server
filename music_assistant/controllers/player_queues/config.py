@@ -44,12 +44,17 @@ from music_assistant.controllers.player_queues.autoplay_filters import (
     CONF_AUTOPLAY_EXCLUDED_SOURCES,
     CONF_AUTOPLAY_FILTER_USERS,
     CONF_AUTOPLAY_FILTERS_ENABLED,
+    CONF_AUTOPLAY_SEASON_DYNAMIC,
     CONF_AUTOPLAY_SEASON_END,
     CONF_AUTOPLAY_SEASON_INTERVAL,
+    CONF_AUTOPLAY_SEASON_INTERVAL_END,
+    CONF_AUTOPLAY_SEASON_INTERVAL_START,
     CONF_AUTOPLAY_SEASON_START,
     CONF_AUTOPLAY_SEASON_TIMEZONE,
     CONF_AUTOPLAY_SEASONAL_SOURCES,
     DEFAULT_SEASON_INTERVAL,
+    DEFAULT_SEASON_INTERVAL_END,
+    DEFAULT_SEASON_INTERVAL_START,
 )
 from music_assistant.controllers.player_queues.constants import (
     CONF_AUTOPLAY_ENABLED,
@@ -443,13 +448,27 @@ def _autoplay_source_filter_entries() -> list[ConfigEntry]:
             )
         ],
         ConfigEntry(
-            key=CONF_AUTOPLAY_SEASON_INTERVAL,
-            type=ConfigEntryType.INTEGER,
-            default_value=DEFAULT_SEASON_INTERVAL,
-            range=(2, 25),
+            key=CONF_AUTOPLAY_SEASON_DYNAMIC,
+            type=ConfigEntryType.BOOLEAN,
+            default_value=False,
             depends_on=CONF_AUTOPLAY_FILTERS_ENABLED,
             category=CATEGORY_AUTOPLAY,
         ),
+        *[
+            ConfigEntry(
+                key=key,
+                type=ConfigEntryType.INTEGER,
+                default_value=default,
+                range=(2, 25),
+                depends_on=CONF_AUTOPLAY_FILTERS_ENABLED,
+                category=CATEGORY_AUTOPLAY,
+            )
+            for key, default in (
+                (CONF_AUTOPLAY_SEASON_INTERVAL, DEFAULT_SEASON_INTERVAL),
+                (CONF_AUTOPLAY_SEASON_INTERVAL_START, DEFAULT_SEASON_INTERVAL_START),
+                (CONF_AUTOPLAY_SEASON_INTERVAL_END, DEFAULT_SEASON_INTERVAL_END),
+            )
+        ],
     ]
 
 

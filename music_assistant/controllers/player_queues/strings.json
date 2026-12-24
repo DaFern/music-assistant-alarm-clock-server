@@ -59,19 +59,31 @@
     },
     "autoplay_season_start": {
       "label": "Season first day",
-      "description": "Annually repeating first day, inclusive (MM-DD)."
+      "description": "Choose the first day of the season. It repeats every year."
     },
     "autoplay_season_end": {
       "label": "Season last day",
-      "description": "Annually repeating last day, inclusive (MM-DD). Use an earlier date for a season spanning New Year."
+      "description": "Choose the last day to include each year. An earlier date spans New Year."
     },
     "autoplay_season_timezone": {
       "label": "Season timezone",
       "description": "Timezone used for date boundaries, for example Europe/London."
     },
+    "autoplay_season_dynamic": {
+      "label": "Dynamic seasonal frequency",
+      "description": "Gradually play seasonal tracks more often by shortening the interval each day. Turn off to use your fixed interval."
+    },
     "autoplay_season_interval": {
       "label": "One seasonal track every N tracks",
       "description": "Seasonal tracks are mixed in only when enough regular tracks are available."
+    },
+    "autoplay_season_interval_start": {
+      "label": "Start of season: one seasonal track every N tracks",
+      "description": "A higher number means fewer seasonal tracks. This must be higher than the end interval."
+    },
+    "autoplay_season_interval_end": {
+      "label": "End of season: one seasonal track every N tracks",
+      "description": "The shortest interval, used on the last day. Seasonal tracks still require enough regular tracks."
     },
     "crossfade_enabled": {
       "label": "Enable crossfade by default",

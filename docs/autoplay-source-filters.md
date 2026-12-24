@@ -9,12 +9,19 @@ filtering for just that account.
 - **Sources excluded from Autoplay**: select the music sources to skip for this account.
 - **Seasonal Autoplay sources**: the full music sources eligible to mix into regular recommendations.
   Keep the source's normal library-track sync enabled. No playlist is created or maintained.
-- **Season first day**, **Season last day**, **Season timezone**: annual inclusive MM-DD dates and an
-  IANA timezone. A start later than the end makes the season wrap around New Year. Invalid dates or
+- **Season first day**, **Season last day**, **Season timezone**: tap a date to choose a month and
+  day on the calendar. Both dates repeat every year and are inclusive in the selected timezone.
+  A start later than the end makes the season wrap around New Year. Invalid dates or
   timezone leave seasonal sources out until corrected.
 - **One seasonal track every N tracks**: an upper limit on the seasonal share when filling a queue.
   For example, 8 adds at most one seasonal track after every seven regular tracks. If there aren't
   enough regular tracks, seasonal tracks do not take over the queue.
+- **Dynamic seasonal frequency** (off by default): choose separate start and end intervals.
+  The interval decreases in equal steps over the season, rounded to the nearest whole number
+  each local day. For 5 November to 30 December the defaults give 1 in 12 on 5 November,
+  1 in 9 on 23 November, 1 in 6 on 12 December and 1 in 3 on 30 December. Choose a higher
+  number at the start than at the end (2–25). A one-day season uses the end interval.
+  Turning this off restores the account's fixed interval.
 
 Previously selected usernames inherit the shared settings until their first filter edit.
 Each first save copies that account's full settings under its stable account ID. Other

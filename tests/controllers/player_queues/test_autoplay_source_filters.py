@@ -47,6 +47,43 @@ def test_year_wrap() -> None:
         assert in_season(utc, "12-01", "01-05", "UTC") == allowed
 
 
+def test_dynamic_spacing_is_opt_in_and_uses_local_days() -> None:
+    """Check the advertised progression and actual insertion slots."""
+    settings = {**SETTINGS, "autoplay_season_dynamic": True}
+    for month, day, interval in ((11, 5, 12), (11, 23, 9), (12, 12, 6), (12, 30, 3)):
+        now = datetime(2026, month, day, tzinfo=UTC)
+        policy = SourceFilters.from_profile(settings, SOURCES, now)
+        assert policy.interval == interval
+        assert policy.blend(list(range(12)), [99]).index(99) == interval - 1
+        assert SourceFilters.from_profile(SETTINGS, SOURCES, now).interval == 4
+    first = datetime(2026, 11, 4, 23, tzinfo=UTC)
+    assert SourceFilters.from_profile(settings, SOURCES, first).interval == 12
+    after = datetime(2026, 12, 30, 23, tzinfo=UTC)
+    assert SourceFilters.from_profile(settings, SOURCES, after).kind(["p3"]) == "excluded"
+
+
+def test_custom_intervals_wrap_and_leap_days() -> None:
+    """Count actual calendar days across New Year and February."""
+    settings = {
+        **SETTINGS,
+        "autoplay_season_dynamic": True,
+        "autoplay_season_interval_start": 10,
+        "autoplay_season_interval_end": 2,
+    }
+    for first, last, today, expected in (
+        ("12-30", "01-03", "2026-12-30", 10),
+        ("12-30", "01-03", "2027-01-01", 6),
+        ("12-30", "01-03", "2027-01-03", 2),
+        ("02-28", "03-01", "2028-02-29", 6),
+        ("02-29", "03-03", "2027-03-01", 10),
+        ("02-01", "02-29", "2027-02-28", 2),
+        ("12-25", "12-25", "2026-12-25", 2),
+    ):
+        now = datetime.fromisoformat(today + "T12:00:00+00:00")
+        profile = {**settings, "autoplay_season_start": first, "autoplay_season_end": last}
+        assert SourceFilters.from_profile(profile, SOURCES, now).interval == expected
+
+
 def test_invalid_season() -> None:
     """Exclude seasonal sources for invalid dates or timezones."""
     for start, end, tz in (("02-30", "12-30", "UTC"), ("11-05", "12-30", "Not/Real")):

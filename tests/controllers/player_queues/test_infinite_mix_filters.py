@@ -166,6 +166,26 @@ async def test_pacing_spans_small_batches_and_season_boundary(
         assert len(_ids(ctrl)) == 3 + int(inside)
 
 
+@pytest.mark.parametrize("mix", [INFINITE_MIX, INFINITE_MIX_FAVORITES])
+async def test_dynamic_interval_on_refill(mix: str) -> None:
+    """Re-evaluate the playback owner's interval as the season advances."""
+    tracks = [_track(str(n), "library", "p1") for n in range(3)]
+    tracks.append(_track("10", "library", "p3"))
+    for track in tracks:
+        track.favorite = True
+    ctrl = _rig(tracks)
+    profiles = {"autoplay_profiles/one": {**SETTINGS, "autoplay_season_dynamic": True}}
+    ctrl.mass.config.get.side_effect = profiles.get
+    with user_auth_context(OWNER), patch(CLOCK) as clock:
+        clock.return_value = datetime(2026, 11, 5, tzinfo=UTC)
+        await ctrl._handle_play_media("q1", _playlist(mix), QueueOption.REPLACE)
+        assert set(_ids(ctrl)) == {"0", "1", "2"}
+        clock.return_value = datetime(2026, 12, 30, tzinfo=UTC)
+        with user_auth_context(VIEWER):
+            await ctrl._fill_dynamic_tracks("q1")
+        assert _ids(ctrl)[3:] == ["10"]
+
+
 async def test_shared_blend_explicit_picks_and_replace() -> None:
     """A guest adding a mix uses the owner; manual leaves and a new owner's mix still play."""
     blocked = _track("2", "library", "p2")

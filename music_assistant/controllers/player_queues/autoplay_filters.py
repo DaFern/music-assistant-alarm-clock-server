@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from calendar import isleap
 from collections import Counter
 from dataclasses import dataclass
 from datetime import date, datetime
@@ -25,8 +26,13 @@ CONF_AUTOPLAY_SEASONAL_SOURCES = "autoplay_seasonal_sources"
 CONF_AUTOPLAY_SEASON_START = "autoplay_season_start"
 CONF_AUTOPLAY_SEASON_END = "autoplay_season_end"
 CONF_AUTOPLAY_SEASON_TIMEZONE = "autoplay_season_timezone"
+CONF_AUTOPLAY_SEASON_DYNAMIC = "autoplay_season_dynamic"
 CONF_AUTOPLAY_SEASON_INTERVAL = "autoplay_season_interval"
+CONF_AUTOPLAY_SEASON_INTERVAL_START = "autoplay_season_interval_start"
+CONF_AUTOPLAY_SEASON_INTERVAL_END = "autoplay_season_interval_end"
 DEFAULT_SEASON_INTERVAL = 8
+DEFAULT_SEASON_INTERVAL_START = 12
+DEFAULT_SEASON_INTERVAL_END = 3
 PROFILE_ROOT = "autoplay_profiles"
 FILTER_DEFAULTS: dict[str, ConfigValueType] = {
     CONF_AUTOPLAY_FILTERS_ENABLED: False,
@@ -35,7 +41,10 @@ FILTER_DEFAULTS: dict[str, ConfigValueType] = {
     CONF_AUTOPLAY_SEASON_START: "",
     CONF_AUTOPLAY_SEASON_END: "",
     CONF_AUTOPLAY_SEASON_TIMEZONE: "UTC",
+    CONF_AUTOPLAY_SEASON_DYNAMIC: False,
     CONF_AUTOPLAY_SEASON_INTERVAL: DEFAULT_SEASON_INTERVAL,
+    CONF_AUTOPLAY_SEASON_INTERVAL_START: DEFAULT_SEASON_INTERVAL_START,
+    CONF_AUTOPLAY_SEASON_INTERVAL_END: DEFAULT_SEASON_INTERVAL_END,
 }
 
 
@@ -82,17 +91,44 @@ def _month_day(value: object) -> tuple[int, int]:
     return month, day
 
 
-def in_season(now: datetime, start: object, end: object, timezone: object) -> bool:
-    """Use recurring, inclusive calendar dates in the configured local timezone."""
+def _season_progress(now: datetime, start: object, end: object, timezone: object) -> float | None:
+    """Return progress across inclusive local dates, or None outside the season."""
     try:
         if not isinstance(timezone, str) or now.tzinfo is None:
-            return False
+            return None
         first, last = _month_day(start), _month_day(end)
-        local = now.astimezone(ZoneInfo(timezone))
+        local = now.astimezone(ZoneInfo(timezone)).date()
     except ValueError, ZoneInfoNotFoundError:
-        return False
+        return None
     day = local.month, local.day
-    return first <= day <= last if first <= last else day >= first or day <= last
+    wraps = first > last
+    active = day >= first or day <= last if wraps else first <= day <= last
+    if not active:
+        return None
+    start_year = local.year - int(wraps and day <= last)
+    end_year = start_year + int(wraps)
+    # Preserve month/day comparisons at a leap-day boundary in ordinary years.
+    if first == (2, 29) and not isleap(start_year):
+        first = (3, 1)
+    if last == (2, 29) and not isleap(end_year):
+        last = (2, 28)
+    start_date = date(start_year, *first)
+    span = (date(end_year, *last) - start_date).days
+    return (local - start_date).days / span if span else 1.0
+
+
+def in_season(now: datetime, start: object, end: object, timezone: object) -> bool:
+    """Use recurring, inclusive calendar dates in the configured local timezone."""
+    return _season_progress(now, start, end, timezone) is not None
+
+
+def dynamic_intervals(settings: Mapping[str, object]) -> tuple[int, int] | None:
+    """Return valid intervals for an increasing seasonal share."""
+    start = settings.get(CONF_AUTOPLAY_SEASON_INTERVAL_START, DEFAULT_SEASON_INTERVAL_START)
+    end = settings.get(CONF_AUTOPLAY_SEASON_INTERVAL_END, DEFAULT_SEASON_INTERVAL_END)
+    if type(start) is int and type(end) is int and 2 <= end < start <= 25:
+        return start, end
+    return None
 
 
 @dataclass(frozen=True, slots=True)
@@ -134,17 +170,20 @@ class SourceFilters:
         interval = (
             interval if type(interval) is int and 2 <= interval <= 25 else DEFAULT_SEASON_INTERVAL
         )
-        return cls(
-            excluded,
-            seasonal,
-            in_season(
-                now,
-                settings.get(CONF_AUTOPLAY_SEASON_START),
-                settings.get(CONF_AUTOPLAY_SEASON_END),
-                settings.get(CONF_AUTOPLAY_SEASON_TIMEZONE),
-            ),
-            interval,
+        progress = _season_progress(
+            now,
+            settings.get(CONF_AUTOPLAY_SEASON_START),
+            settings.get(CONF_AUTOPLAY_SEASON_END),
+            settings.get(CONF_AUTOPLAY_SEASON_TIMEZONE),
         )
+        if (
+            progress is not None
+            and settings.get(CONF_AUTOPLAY_SEASON_DYNAMIC) is True
+            and (bounds := dynamic_intervals(settings))
+        ):
+            start, end = bounds
+            interval = round(start + (end - start) * progress)
+        return cls(excluded, seasonal, progress is not None, interval)
 
     def kind(self, sources: Iterable[str]) -> str:
         """Prioritize excluded mappings and restrict seasonal tracks to the paced pool."""

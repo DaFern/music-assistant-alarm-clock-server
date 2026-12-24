@@ -14,10 +14,13 @@ from music_assistant_models.errors import InvalidDataError
 from music_assistant.controllers.player_queues.autoplay_filters import (
     CONF_AUTOPLAY_EXCLUDED_SOURCES,
     CONF_AUTOPLAY_FILTER_USERS,
+    CONF_AUTOPLAY_SEASON_INTERVAL_END,
+    CONF_AUTOPLAY_SEASON_INTERVAL_START,
     CONF_AUTOPLAY_SEASONAL_SOURCES,
     FILTER_DEFAULTS,
     PROFILE_ROOT,
     autoplay_profile,
+    dynamic_intervals,
 )
 
 if TYPE_CHECKING:
@@ -112,6 +115,15 @@ class AutoplayEditor:
             elif type(value) is not type(default) or (type(value) is int and not 2 <= value <= 25):
                 raise InvalidDataError(f"Invalid value for {field}")
             changes[field] = value
+        if (
+            owner
+            and (
+                CONF_AUTOPLAY_SEASON_INTERVAL_START in changes
+                or CONF_AUTOPLAY_SEASON_INTERVAL_END in changes
+            )
+            and not dynamic_intervals({**autoplay_profile(mass, owner), **changes})
+        ):
+            raise InvalidDataError("The season start interval must exceed the end interval")
         return (owner, changes) if owner else None
 
 

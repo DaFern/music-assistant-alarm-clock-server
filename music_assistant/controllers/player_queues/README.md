@@ -496,6 +496,11 @@ Two refill paths share the same "running low" trigger:
   stays and is fetched again on the next top-up. A used-up item stays listed in `sources`, behind
   the others, while the current or an upcoming item comes from it; the queue persists these items
   (`retired_source_items`) and a snapshot or transfer takes them along with its sources.
+  For a playback owner with [source filters](../../../docs/autoplay-source-filters.md), the
+  built-in Infinite Mix playlists draw separate regular and seasonal library samples through
+  `infinite_mix.py`, including on end-of-queue recovery. Both samples enforce source access,
+  exclusions, dislikes and the Favorites variant's favorites constraint before allocation.
+  Finite sources in the same pool keep their explicit selections.
 - **Autoplay** is the single "keep going" switch; what it appends is dispatched on the media type of
   the queue's last item, since that is the item the appended ones follow. Music continues with the
   configured mode: similar tracks (seeded from the enqueued items), an infinite library mix
@@ -586,7 +591,9 @@ starting point.
 
 On a dynamic queue the managed pool picks the refill tracks. Smart Fades ordering then sorts that
 accepted batch from the existing queue tail. Both order one batch at a time and consider every
-track in it.
+track in it. For filtered Infinite Mix sources the pool inserts seasonal tracks after ordering,
+counting generated picks by their saved origins across batches. A newly added mix follows the
+last existing mix pick so interleaving cannot put seasonal tracks too close together.
 
 No analysis is started for this. Unknown data stays neutral. The score uses tempo, graded Camelot
 key affinity and end-to-start RMS energy. These are ranking signals, not filters. A silent outgoing

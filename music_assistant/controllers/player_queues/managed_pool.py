@@ -34,7 +34,7 @@ import logging
 import math
 from collections import deque
 from contextlib import suppress
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from typing import TYPE_CHECKING, cast
 
@@ -44,6 +44,7 @@ from music_assistant_models.media_items import Track
 
 from music_assistant.controllers.music.favorites import without_disliked_tracks
 from music_assistant.controllers.music.recency import song_keys
+from music_assistant.controllers.player_queues.autoplay_filters import SourceFilters
 from music_assistant.controllers.player_queues.constants import (
     MANAGED_POOL_SOURCE_CAP,
     MANAGED_POOL_TARGET,
@@ -55,6 +56,11 @@ from music_assistant.controllers.player_queues.helpers import (
     is_finite_radio,
     origin_for,
     space_by_artist,
+)
+from music_assistant.controllers.player_queues.infinite_mix import (
+    infinite_mix_id,
+    regular_run,
+    sample_mix,
 )
 from music_assistant.controllers.player_queues.media_resolver import ResolvedItem
 from music_assistant.controllers.player_queues.smart_fade_ordering import order_tracks
@@ -69,6 +75,7 @@ if TYPE_CHECKING:
 
     from music_assistant.controllers.music.recency import RecencySnapshot, RecencyWindows
     from music_assistant.controllers.player_queues.controller import PlayerQueuesController
+    from music_assistant.controllers.player_queues.state import PlayerQueueData
 
 
 class PoolWeightModel(StrEnum):
@@ -101,6 +108,8 @@ class DynamicSource:
     multiplicity: int
     fill_mode: DynamicFillMode
     candidates: list[Track] = field(default_factory=list)
+    seasonal: list[Track] = field(default_factory=list)
+    policy: SourceFilters = field(default_factory=SourceFilters)
 
 
 @dataclass(slots=True)
@@ -142,6 +151,8 @@ class ManagedPool:
         *,
         is_initial: bool,
         preceding_items: list[QueueItem] | None = None,
+        allowed: set[str] | None = None,
+        recovery_source: MediaItemType | None = None,
     ) -> list[ResolvedItem]:
         """
         Build (or top up) the managed pool and return the tracks to add.
@@ -153,6 +164,8 @@ class ManagedPool:
             never does; False tops the pool up to its target from all of its sources.
         :param preceding_items: The queue items the tracks will be placed behind, which the batch
             is sized and deduped against. Defaults to all of the queue's items.
+        :param allowed: Shared catalogue for an interactive request.
+        :param recovery_source: Only refill this source when recovering an exhausted queue.
         """
         if (queue_data := self.queues.queue_data_or_none(queue_id)) is None:
             # the queue was removed while this background refill was starting up
@@ -161,7 +174,11 @@ class ManagedPool:
         # a top-up folds the dynamic playlists in so all sources are mixed, weighted and
         # recency-gated together; the initial fill, which only the tests run, skips them
         sources, snapshot, windows = await self._gather(
-            queue_id, queue_data.userid, include_dynamic=not is_initial
+            queue_id,
+            queue_data.userid,
+            include_dynamic=not is_initial,
+            allowed=allowed,
+            recovery_source=recovery_source,
         )
         if not sources:
             return []
@@ -197,12 +214,25 @@ class ManagedPool:
                 preceding_track=preceding_track,
             )
             chosen = [picks[track] for track in ordered]
+        chosen = _pace_mix(
+            chosen,
+            sources,
+            items,
+            queue_data,
+            slots,
+            pool_keys,
+            pool_song_keys,
+            snapshot,
+            windows,
+        )
         # Keep the existing finite-source bookkeeping after ordering: mark dispatched tracks,
         # page more in and retire exhausted sources.
         await self._reconcile_tracks(queue_id, sources, chosen, snapshot, windows)
         return chosen
 
-    async def blend(self, queue_id: str, sources: list[MediaItemType]) -> list[ResolvedItem]:
+    async def blend(
+        self, queue_id: str, sources: list[MediaItemType], *, allowed: set[str] | None = None
+    ) -> list[ResolvedItem]:
         """
         Pick the tracks that sources just added to a queue bring into its managed pool.
 
@@ -213,6 +243,7 @@ class ManagedPool:
 
         :param queue_id: The queue the sources were added to.
         :param sources: The source items just added, already stored as the queue's sources.
+        :param allowed: Shared catalogue for the new sources.
         """
         if (queue_data := self.queues.queue_data_or_none(queue_id)) is None:
             return []
@@ -223,7 +254,7 @@ class ManagedPool:
         all_sources = sum(1 for item in queue_data.source_items if _uri(item))
         slots = math.ceil(MANAGED_POOL_TARGET * len(added) / all_sources)
         added_sources, snapshot, windows = await self._gather(
-            queue_id, queue_data.userid, include_dynamic=True, uris=set(added)
+            queue_id, queue_data.userid, include_dynamic=True, uris=set(added), allowed=allowed
         )
         if not added_sources:
             return []
@@ -239,8 +270,26 @@ class ManagedPool:
             # change their order
             space_artists=False,
         )
+        chosen = _pace_mix(
+            chosen,
+            added_sources,
+            queue_data.items,
+            queue_data,
+            slots,
+            pool_keys,
+            pool_song_keys,
+            snapshot,
+            windows,
+        )
         await self._reconcile_tracks(queue_id, added_sources, chosen, snapshot, windows)
         return chosen
+
+    def mix_policy(self, sources: list[MediaItemType], userid: str | None) -> SourceFilters:
+        """Read the playback owner's policy only for built-in Infinite Mix generation."""
+        owner = get_current_user()
+        if owner and userid and owner.user_id == userid and any(map(infinite_mix_id, sources)):
+            return self.queues._autoplay.source_filters(owner.username)
+        return SourceFilters()
 
     def forget(self, queue_id: str) -> None:
         """Drop all materialized finite-source state for a queue (it was cleared or removed)."""
@@ -270,6 +319,8 @@ class ManagedPool:
         *,
         include_dynamic: bool,
         uris: set[str] | None = None,
+        allowed: set[str] | None = None,
+        recovery_source: MediaItemType | None = None,
     ) -> tuple[list[DynamicSource], RecencySnapshot, RecencyWindows]:
         """
         Fetch the candidates of a queue's sources, with the play history to gate them against.
@@ -278,6 +329,8 @@ class ManagedPool:
         :param userid: The user the queue plays for.
         :param include_dynamic: Whether to include dynamic sources.
         :param uris: Fetch only the sources with these uris; None fetches all of them.
+        :param allowed: Shared catalogue for the new sources.
+        :param recovery_source: The single source to recover at the end of a queue.
         """
         windows = self.queues.recency_windows()
         snapshot = await self.mass.music.recency.snapshot(windows, userid=userid)
@@ -285,28 +338,46 @@ class ManagedPool:
         # played tracks while over-generating; allocate_refill still applies the authoritative gate
         with track_filter(lambda track: not snapshot.track_recent(track, windows.song_seconds)):
             sources = await self._collect_sources(
-                queue_id, include_dynamic=include_dynamic, uris=uris
+                queue_id,
+                userid,
+                allowed,
+                recovery_source,
+                include_dynamic=include_dynamic,
+                uris=uris,
             )
         return sources, snapshot, windows
 
     async def _collect_sources(
-        self, queue_id: str, *, include_dynamic: bool, uris: set[str] | None = None
+        self,
+        queue_id: str,
+        userid: str | None,
+        allowed: set[str] | None,
+        recovery_source: MediaItemType | None,
+        *,
+        include_dynamic: bool,
+        uris: set[str] | None = None,
     ) -> list[DynamicSource]:
         """
         Group the queue's source items into dynamic sources and fetch each one's candidates.
 
         :param queue_id: The queue being filled.
+        :param userid: Playback owner when the refill started.
+        :param allowed: Shared catalogue for the new sources.
+        :param recovery_source: The single source to recover at the end of a queue.
         :param include_dynamic: Whether to include dynamic sources; the initial fill, which only
             the tests run, skips them.
         :param uris: Collect only the sources with these uris; None collects all of them.
         """
-        if (queue_data := self.queues.queue_data_or_none(queue_id)) is None:
+        if (
+            queue_data := self.queues.queue_data_or_none(queue_id)
+        ) is None or queue_data.userid != userid:
             # the queue was removed while earlier fetches of this refill were awaited
             return []
         # multiplicity = how often a source was added (adding a source more than once weights it up)
         counts: dict[str, int] = {}
         items: dict[str, MediaItemType] = {}
-        for item in queue_data.source_items:
+        entries = [recovery_source] if recovery_source else queue_data.source_items
+        for item in entries:
             if is_dynamic_source(item) and not include_dynamic:
                 continue
             if not (uri := _uri(item)):
@@ -316,12 +387,33 @@ class ManagedPool:
                 items.setdefault(uri, item)
         if not items:
             return []
+        owner = get_current_user()
+        policy = self.mix_policy(list(items.values()), userid)
         materialized = self._materialized.setdefault(queue_id, {})
         sources: list[DynamicSource] = []
         for uri, media_item in items.items():
             if is_dynamic_source(media_item):
                 fill_mode = DynamicFillMode.DYNAMIC
-                candidates = await self._fetch_dynamic(media_item, queue_data.userid)
+                mix_id = infinite_mix_id(media_item)
+                if mix_id and userid and (not owner or owner.user_id != userid):
+                    continue
+                if mix_id and owner and (policy.excluded or policy.seasonal):
+                    with suppress(MusicAssistantError):
+                        candidates, seasonal = await sample_mix(
+                            self.mass, owner, mix_id, policy, allowed
+                        )
+                        sources.append(
+                            DynamicSource(
+                                media_item,
+                                counts[uri],
+                                fill_mode,
+                                candidates,
+                                seasonal=seasonal,
+                                policy=policy,
+                            )
+                        )
+                    continue
+                candidates = await self._fetch_dynamic(media_item, userid)
             else:
                 # a finite source is materialized once, then its deque feeds (and is advanced by)
                 # every refill so it plays through instead of recycling tracks that age out
@@ -481,6 +573,79 @@ class ManagedPool:
         self.logger.debug(
             "Finite source(s) exhausted on queue %s; %d source(s) remain", queue_id, len(remaining)
         )
+
+
+def _pace_mix(
+    chosen: list[ResolvedItem],
+    sources: list[DynamicSource],
+    items: list[QueueItem],
+    queue_data: PlayerQueueData,
+    slots: int,
+    pool_keys: set[Track],
+    pool_song_keys: set[tuple[str, str]],
+    snapshot: RecencySnapshot,
+    windows: RecencyWindows,
+) -> list[ResolvedItem]:
+    """Insert seasonal picks after ordering, displacing only generated mix tracks."""
+    policy = next((source.policy for source in sources if source.seasonal), None)
+    if not policy or not slots:
+        return chosen
+    uris = {
+        uri
+        for source in sources
+        if infinite_mix_id(source.media_item) and (uri := _uri(source.media_item))
+    }
+    # A blend fetches only newly added sources. Count the other mix's library
+    # alias as well, so a seasonal pick there still resets the interval.
+    uris.update(
+        uri for item in queue_data.source_items if infinite_mix_id(item) and (uri := _uri(item))
+    )
+    regular = regular_run(items, uris, policy, queue_data.userid)
+    positions = [
+        i
+        for i, pick in enumerate(chosen)
+        if pick.origin and pick.origin.container and pick.origin.container.uri in uris
+    ]
+    capacity = len(positions) + slots - len(chosen)
+    if not capacity or regular + len(positions) < policy.interval - 1:
+        return chosen
+    # Keep seasonal candidates out of the regular recency fallback. A seasonal
+    # pool with no fresh tracks can simply miss its turn.
+    taken = {cast("Track", pick.item) for pick in chosen}
+    blocked = pool_keys | taken
+    songs = pool_song_keys | {key for track in taken for key in song_keys(track)}
+    seasonal = []
+    for source in sources:
+        if source.seasonal:
+            batch = replace(source, candidates=source.seasonal)
+            batch.candidates = _eligible(batch, blocked, songs, snapshot, windows)
+            seasonal.append(batch)
+    extras = iter(
+        allocate_refill(
+            seasonal,
+            slots=capacity,
+            pool_keys=blocked,
+            pool_song_keys=songs,
+            snapshot=snapshot,
+            windows=windows,
+            space_artists=False,
+        )
+    )
+    picks = deque(chosen[i] for i in positions)
+    paced: list[ResolvedItem] = []
+    while len(paced) < capacity:
+        if regular >= policy.interval - 1 and (extra := next(extras, None)):
+            paced.append(extra)
+            regular = 0
+        elif picks:
+            paced.append(picks.popleft())
+            regular += 1
+        else:
+            break
+    for index, pick in zip(positions, paced, strict=False):
+        chosen[index] = pick
+    chosen.extend(paced[len(positions) :])
+    return chosen
 
 
 def allocate_refill(

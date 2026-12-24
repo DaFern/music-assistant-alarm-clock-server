@@ -60,6 +60,7 @@ from music_assistant.controllers.player_queues.helpers import (
     played_as_part_of_album,
     played_from_album,
 )
+from music_assistant.controllers.player_queues.infinite_mix import infinite_mix_id
 from music_assistant.controllers.streams.inband_titles import apply_heard_inband_title
 from music_assistant.controllers.webserver.helpers.auth_middleware import (
     set_current_user,
@@ -73,7 +74,7 @@ from music_assistant.models.player import Player
 from music_assistant.models.plugin import PluginProvider
 
 if TYPE_CHECKING:
-    from music_assistant_models.media_items import PlayableMediaItemType
+    from music_assistant_models.media_items import PlayableMediaItemType, Track
     from music_assistant_models.player_queue import PlayerQueue, PlayLogEntry
     from music_assistant_models.queue_item import QueueItem
 
@@ -769,21 +770,36 @@ class PlaybackTrackerMixin(_PlayerQueuesBase):
                 # Restore the queue owner's user context so provider filters and
                 # per-user logic (e.g. smart playlist dedup) are respected during
                 # this background refill, mirroring _fill_dynamic_tracks.
+                owner_id = queue_data.userid
                 playback_user = (
-                    await self.mass.webserver.auth.get_user(queue_data.userid)
-                    if queue_data.userid
-                    else None
+                    await self.mass.webserver.auth.get_user(owner_id) if owner_id else None
                 )
+                if owner_id and (not playback_user or queue_data.userid != owner_id):
+                    return False
                 set_current_user(playback_user)
                 # the refill runs as the owner, not as a user the scheduling call impersonated
                 set_impersonated_user(None)
-                dynamic_tracks = await self._media_resolver.get_dynamic_source_tracks(
-                    dynamic_source
+                policy = (
+                    self._managed_pool.mix_policy([dynamic_source], owner_id)
+                    if infinite_mix_id(dynamic_source)
+                    else None
                 )
-                dynamic_tracks = await without_disliked_tracks(
-                    self.mass, queue_data.userid, dynamic_tracks
-                )
-                if not await self._still_at_its_end(queue, queue_data, session_id):
+                if policy and (policy.excluded or policy.seasonal):
+                    picks = await self._managed_pool.fill(
+                        queue.queue_id, is_initial=False, recovery_source=dynamic_source
+                    )
+                    dynamic_tracks = [cast("Track", pick.item) for pick in picks]
+                else:
+                    dynamic_tracks = await self._media_resolver.get_dynamic_source_tracks(
+                        dynamic_source
+                    )
+                    dynamic_tracks = await without_disliked_tracks(
+                        self.mass, owner_id, dynamic_tracks
+                    )
+                if (
+                    not await self._still_at_its_end(queue, queue_data, session_id)
+                    or queue_data.userid != owner_id
+                ):
                     return True
                 if dynamic_tracks:
                     queue_items = [

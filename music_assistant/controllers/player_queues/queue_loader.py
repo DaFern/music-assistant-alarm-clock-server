@@ -86,6 +86,7 @@ from music_assistant.controllers.player_queues.helpers import (
     played_from_album,
     replace_media_item,
 )
+from music_assistant.controllers.player_queues.infinite_mix import infinite_mix_id
 from music_assistant.controllers.player_queues.managed_pool import gate_tracks
 from music_assistant.controllers.player_queues.playback_profile import (
     catalogue_uri,
@@ -757,11 +758,10 @@ class QueueLoaderMixin(_PlayerQueuesBase):
         queue = queue_data.queue
         # restore the queue owner's user context so their music sources are respected during
         # this background refill (dynamic-playlist generation honours the current user)
-        playback_user = (
-            await self.mass.webserver.auth.get_user(queue_data.userid)
-            if queue_data.userid
-            else None
-        )
+        owner_id = queue_data.userid
+        playback_user = await self.mass.webserver.auth.get_user(owner_id) if owner_id else None
+        if owner_id and (not playback_user or queue_data.userid != owner_id):
+            return
         set_current_user(playback_user)
         # the refill runs as the owner, not as a user the scheduling call impersonated
         set_impersonated_user(None)
@@ -770,7 +770,7 @@ class QueueLoaderMixin(_PlayerQueuesBase):
         # the tail cap below is a defensive ceiling so the unplayed tail never grows past
         # MANAGED_POOL_MAX.
         pool_tracks = await self._managed_pool.fill(queue_id, is_initial=False)
-        if self._queue_data.get(queue_id) is not queue_data:
+        if self._queue_data.get(queue_id) is not queue_data or queue_data.userid != owner_id:
             # the queue was removed or re-registered while tracks were fetched
             return
         # keep the unplayed tail within the bounded pool size (no current_index => nothing played yet)
@@ -1694,7 +1694,7 @@ class QueueLoaderMixin(_PlayerQueuesBase):
         try:
             pool_tracks = _checked_items(
                 await self._fill_rebuilt_pool(
-                    queue_id, queue_data.items[:insert_at] + picks, start_playing
+                    queue_id, queue_data.items[:insert_at] + picks, start_playing, allowed
                 ),
                 allowed,
             )
@@ -1767,7 +1767,11 @@ class QueueLoaderMixin(_PlayerQueuesBase):
         self.update_next_item_on_player(queue_id)
 
     async def _fill_rebuilt_pool(
-        self, queue_id: str, preceding_items: list[QueueItem], start_playing: bool
+        self,
+        queue_id: str,
+        preceding_items: list[QueueItem],
+        start_playing: bool,
+        allowed: set[str] | None = None,
     ) -> list[ResolvedItem]:
         """
         Return the tracks of a queue's rebuilt managed pool, each with the source it came from.
@@ -1778,18 +1782,19 @@ class QueueLoaderMixin(_PlayerQueuesBase):
         :param queue_id: The queue whose pool is rebuilt.
         :param preceding_items: The queue items the tracks will be placed behind.
         :param start_playing: Whether playback starts on the batch.
+        :param allowed: Shared catalogue for the new sources.
         """
         # the listener waits for the start, which a service's rate limit could hold up for
         # minutes: the first batch takes what it gets right away, the refills wait it out
         with without_rate_limit_waits() if start_playing else nullcontext():
             tracks = await self._managed_pool.fill(
-                queue_id, is_initial=False, preceding_items=preceding_items
+                queue_id, is_initial=False, preceding_items=preceding_items, allowed=allowed
             )
         if tracks or not start_playing:
             return tracks
         # with nothing to start on, the batch waits the rate limit out after all
         return await self._managed_pool.fill(
-            queue_id, is_initial=False, preceding_items=preceding_items
+            queue_id, is_initial=False, preceding_items=preceding_items, allowed=allowed
         )
 
     async def _blend_into_tail(
@@ -1809,13 +1814,26 @@ class QueueLoaderMixin(_PlayerQueuesBase):
         # refill that hands out the same tracks
         self._set_transitioning(queue_id, True)
         try:
-            tracks = _checked_items(await self._managed_pool.blend(queue_id, sources), allowed)
+            tracks = _checked_items(
+                await self._managed_pool.blend(queue_id, sources, allowed=allowed), allowed
+            )
             queue_items = _mixed_in_items(queue_id, tracks, queue_data.userid)
             if not queue_items:
                 return
             insert_at = self._first_unheld_index(queue_id)
             if picks := self._play_next_picks(queue_id, insert_at):
                 insert_at = queue_data.items.index(picks[-1], insert_at) + 1
+            if any(map(infinite_mix_id, sources)):
+                policy = self._managed_pool.mix_policy(sources, queue_data.userid)
+                if policy.seasonal_now and policy.seasonal:
+                    # The new batch was paced against existing mix picks. Preserve that
+                    # order while still blending with the finite tail.
+                    mix_uris = {s.uri for s in queue_data.source_items if infinite_mix_id(s)}
+                    for index in range(len(queue_data.items) - 1, insert_at - 1, -1):
+                        origin = queue_data.items[index].origin
+                        if origin and origin.container and origin.container.uri in mix_uris:
+                            insert_at = index + 1
+                            break
             await self.load(
                 queue_id,
                 interleave_groups([queue_data.items[insert_at:], queue_items]),

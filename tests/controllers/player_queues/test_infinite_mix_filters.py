@@ -258,6 +258,18 @@ async def test_unrestricted_mix_uses_provider(settings: dict[str, object]) -> No
     ctrl.get_dynamic_source_tracks.assert_awaited_once()
 
 
+async def test_family_mode_precedes_mix_recency_fallback() -> None:
+    """An entirely recent mix still cannot reintroduce an explicit track."""
+    tracks = [_track(str(i), "library", "p1") for i in range(3)]
+    tracks[0].metadata.explicit = True
+    tracks[1].metadata.lrc_lyrics = "[00:01]shit"
+    ctrl = _rig(tracks, recent=True)
+    ctrl._queue_data["q1"].queue.extra_attributes["family_mode"] = True
+    with user_auth_context(OWNER):
+        await ctrl._handle_play_media("q1", _playlist(INFINITE_MIX), QueueOption.REPLACE)
+    assert _ids(ctrl) == ["2"]
+
+
 async def test_no_eligible_tracks_and_dislikes() -> None:
     """Empty selection fails clearly and cannot leak through the start retry."""
     ctrl = _rig(

@@ -65,6 +65,7 @@ from music_assistant.controllers.player_queues.infinite_mix import (
 from music_assistant.controllers.player_queues.media_resolver import ResolvedItem
 from music_assistant.controllers.player_queues.smart_fade_ordering import order_tracks
 from music_assistant.controllers.webserver.helpers.auth_middleware import get_current_user
+from music_assistant.helpers.family_mode import family_candidates
 from music_assistant.helpers.provider_access import exact_provider, hidden_music_sources
 from music_assistant.helpers.track_filter import track_filter
 
@@ -345,6 +346,10 @@ class ManagedPool:
                 include_dynamic=include_dynamic,
                 uris=uris,
             )
+        if data := self.queues.queue_data_or_none(queue_id):
+            for source in sources:
+                source.candidates = await family_candidates(data.queue, source.candidates)
+                source.seasonal = await family_candidates(data.queue, source.seasonal)
         return sources, snapshot, windows
 
     async def _collect_sources(

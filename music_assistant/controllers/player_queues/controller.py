@@ -122,6 +122,12 @@ from music_assistant.controllers.webserver.helpers.auth_middleware import (
 )
 from music_assistant.helpers.api import api_command
 from music_assistant.helpers.config_entries import PLAYBACK_TARGET_TYPES
+from music_assistant.helpers.family_mode import (
+    FAMILY_MODE,
+    FamilyModeBlocked,
+    blocked_item,
+    family_mode_enabled,
+)
 from music_assistant.helpers.one_shot_briefing import (
     MixLevels,
     PreparedBriefing,
@@ -601,6 +607,57 @@ class PlayerQueuesController(
         return None
 
     # Queue commands
+
+    @api_command(
+        "player_queues/family_mode",
+        required_scope=Scope.QUEUES_CONTROL,
+        allow_impersonation=True,
+    )
+    async def set_family_mode(self, queue_id: str, enabled: bool) -> None:
+        """Toggle explicit track filtering for the selected player queue."""
+        queue_id = self._resolve_queue_id(queue_id)
+        self._check_player_permission(queue_id)
+        async with self.mass.players.get_group_and_player_lock(queue_id):
+            if (data := self._queue_data.get(queue_id)) is None:
+                raise PlayerUnavailableError(f"Queue {queue_id} is not available")
+            queue = data.queue
+            if family_mode_enabled(queue) == enabled:
+                return
+            queue.extra_attributes[FAMILY_MODE] = enabled
+            index = queue.current_index
+            current = queue.current_item
+            queue.next_item = self.get_next_item(queue_id, index) if index is not None else None
+            self.signal_update(queue_id)
+            if (
+                enabled
+                and queue.active
+                and queue.state in (PlaybackState.PLAYING, PlaybackState.PAUSED)
+                and current is not None
+                and current.media_type == MediaType.TRACK
+                and index is not None
+            ):
+                skip = blocked_item(queue, current)
+                # A device may already hold the next song, or mixed audio from a flow.
+                # Retire that session before it can play through the new filter.
+                if (
+                    skip
+                    or queue.flow_mode
+                    or queue.crossfade_enabled
+                    or data.next_item_id_enqueued
+                    or (queue.index_in_buffer is not None and queue.index_in_buffer != index)
+                ):
+                    playing = queue.state == PlaybackState.PLAYING
+                    target = queue.next_item if skip else current
+                    position = 0 if skip else int(self._item_position(queue))
+                    await self._handle_stop(queue_id, keep_sleep_timer=target is not None)
+                    if playing and target is not None:
+                        await self._play_index(queue_id, target.queue_item_id, position, False)
+                    return
+            if enabled and queue.active and queue.state == PlaybackState.PLAYING and current:
+                self._preload_next_item(queue_id, current.queue_item_id)
+            else:
+                self.update_next_item_on_player(queue_id, force=True)
+            self.release_unneeded_audio(queue_id)
 
     @api_command(
         "player_queues/shuffle",
@@ -1381,6 +1438,10 @@ class PlayerQueuesController(
         # restart current track if elapsed > 5s, otherwise go to previous
         if queue.corrected_elapsed_time < 5:
             prev_index = max(current_index - 1, 0)
+            if family_mode_enabled(queue):
+                items = self._queue_data[queue_id].items
+                while prev_index > 0 and blocked_item(queue, items[prev_index]):
+                    prev_index -= 1
         self._step_to_index(queue_id, queue, prev_index, starts_player)
 
     @api_command(
@@ -2623,14 +2684,16 @@ class PlayerQueuesController(
             raise QueueEmpty("Invalid item id for queue given.")
         next_item: QueueItem | None = None
         idx = 0
+        cursor = cur_index
+        screened: set[str] = set()
         while True:
-            next_index = self._get_next_index(queue_id, cur_index + idx)
+            next_index = self._get_next_index(queue_id, cursor)
             if next_index is None:
                 raise QueueEmpty("No more tracks left in the queue.")
             queue_item = self.get_item(queue_id, next_index)
             if queue_item is None:
                 raise QueueEmpty("No more tracks left in the queue.")
-            if idx >= 10:
+            if idx >= 10 or queue_item.queue_item_id in screened:
                 # we only allow 10 retries to prevent infinite loops
                 raise QueueEmpty("No more (playable) tracks left in the queue.")
             try:
@@ -2645,11 +2708,15 @@ class PlayerQueuesController(
                 ):
                     # the upcoming items were replaced while this one loaded (a mix that
                     # refilled), so go on with the item that took its place
-                    cur_index, idx = rebuilt_index, 0
+                    cur_index, cursor, idx = rebuilt_index, rebuilt_index, 0
+                    screened.clear()
                     continue
                 # we're all set, this is our next item
                 next_item = queue_item
                 break
+            except FamilyModeBlocked:
+                screened.add(queue_item.queue_item_id)
+                cursor = next_index
             except ProviderStreamLimitError:
                 # transient source capacity, do not burn a playable item over it
                 raise
@@ -2660,6 +2727,7 @@ class PlayerQueuesController(
                 )
                 queue_item.available = False
                 idx += 1
+                cursor = next_index if family_mode_enabled(queue) else cur_index + idx
         if idx != 0:
             # we skipped some items, signal a queue items update
             self.update_items(queue_id, self._queue_data[queue_id].items)
@@ -3679,6 +3747,7 @@ class PlayerQueuesController(
             (queue := self.get(queue_id))
             and queue.active
             and queue.state == PlaybackState.PAUSED
+            and not (queue.current_item and blocked_item(queue, queue.current_item))
             and not self.has_lost_paused_stream(queue_id)
         ):
             # forward the actual play/unpause command to the player,
@@ -4363,7 +4432,6 @@ class PlayerQueuesController(
         index = requested_index
         attempts = 0
         refilled = False
-        loaded_item: QueueItem | None = None
         while attempts < _MAX_LOAD_ATTEMPTS:
             queue_item = self.get_item(queue_id, index)
             if not queue_item:
@@ -4384,8 +4452,9 @@ class PlayerQueuesController(
                         queue_item,
                         seek_position if index == requested_index else 0,
                     )
-                    loaded_item = queue_item
-                    break
+                    return index, queue_item
+                except FamilyModeBlocked as blocked:
+                    err = blocked
                 except (
                     MediaNotFoundError,
                     AudioError,
@@ -4424,7 +4493,9 @@ class PlayerQueuesController(
             if next_index is None:
                 # Surface an AudioError's own (actionable) message;
                 # MediaNotFoundError gets the generic wording.
-                if isinstance(err, AudioError) and str(err):
+                if isinstance(err, FamilyModeBlocked):
+                    msg = "No more tracks available with Family Mode on"
+                elif isinstance(err, AudioError) and str(err):
                     msg = str(err)
                 else:
                     msg = f"Playback failed for {queue_item.name} - no more tracks available"
@@ -4439,10 +4510,8 @@ class PlayerQueuesController(
             index = next_index
             # the item being tried is the one the player is about to fetch
             queue.index_in_buffer = index
-        if loaded_item is None:
-            await self._end_failed_start(queue_data)
-            raise MediaNotFoundError("No playable item found to start playback")
-        return index, loaded_item
+        await self._end_failed_start(queue_data)
+        raise MediaNotFoundError("No playable item found to start playback")
 
     def _make_start_item_current(
         self,

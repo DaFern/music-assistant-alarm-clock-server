@@ -103,6 +103,13 @@ from music_assistant.controllers.webserver.helpers.auth_middleware import (
     user_auth_context,
 )
 from music_assistant.helpers.audio import get_probed_duration, store_probed_duration
+from music_assistant.helpers.family_mode import (
+    FamilyModeBlocked,
+    blocked_item,
+    family_candidates,
+    family_mode_enabled,
+    remember_track_flags,
+)
 from music_assistant.helpers.provider_access import (
     playback_sources,
     playback_sources_for,
@@ -458,6 +465,8 @@ class QueueLoaderMixin(_PlayerQueuesBase):
         if not queue_item.available:
             raise MediaNotFoundError(f"Item {queue_item.uri} is not available")
 
+        if blocked_item(queue, queue_item):
+            raise FamilyModeBlocked("Track excluded by Family Mode")
         if queue_item.media_item and isinstance(queue_item.media_item, Track):
             looked_up = queue_item.media_item.provider == EXTERNAL_ID_PROVIDER
             if looked_up:
@@ -529,6 +538,10 @@ class QueueLoaderMixin(_PlayerQueuesBase):
             elif album:
                 # Restore original album if we have no better alternative from the library
                 queue_item.media_item.album = album
+            if remember_track_flags(queue_item):
+                self._queue_data[queue_id].items_cache_dirty = True
+            if blocked_item(queue, queue_item):
+                raise FamilyModeBlocked("Track excluded by Family Mode")
         if is_start:
             # a track skip should hand its source slot to the item the user is starting
             await self._abort_superseded_source_buffers(
@@ -735,6 +748,26 @@ class QueueLoaderMixin(_PlayerQueuesBase):
         ):
             return None
         # handle repeat single track
+        if family_mode_enabled(queue):
+            # One bounded pass, even with repeat-all and an entirely flagged queue.
+            # An excluded track must not trap repeat-one or consume provider retries.
+            if (
+                not is_skip
+                and queue.repeat_mode == RepeatMode.ONE
+                and 0 <= cur_index < len(queue_items)
+                and not blocked_item(queue, queue_items[cur_index])
+            ):
+                return cur_index if allow_repeat else None
+            for offset in range(1, len(queue_items) + 1):
+                candidate = cur_index + offset
+                if candidate >= len(queue_items):
+                    if not allow_repeat or queue.repeat_mode != RepeatMode.ALL:
+                        return None
+                    candidate %= len(queue_items)
+                item = queue_items[candidate]
+                if item.available and not blocked_item(queue, item):
+                    return candidate
+            return None
         if queue.repeat_mode == RepeatMode.ONE and not is_skip:
             return cur_index if allow_repeat else None
         # handle cur_index is last index of the queue
@@ -916,8 +949,10 @@ class QueueLoaderMixin(_PlayerQueuesBase):
                     )
             if policy.excluded or policy.seasonal:
                 tracks = await self._autoplay.normal_source_tracks(tracks, policy)
+            tracks = await family_candidates(queue, tracks)
             if not tracks and mode == AutoplayMode.AUTO:
                 tracks = await self._autoplay.get_library_tracks(queue, existing_tracks)
+                tracks = await family_candidates(queue, tracks)
                 if policy.excluded or policy.seasonal:
                     tracks = await self._autoplay.normal_source_tracks(tracks, policy)
         except MusicAssistantError as err:
@@ -939,7 +974,9 @@ class QueueLoaderMixin(_PlayerQueuesBase):
                 seasonal = await self._autoplay.seasonal_source_tracks(
                     policy, existing_tracks | set(tracks)
                 )
-                seasonal = await without_disliked_tracks(self.mass, owner_id, seasonal)
+                seasonal = await family_candidates(
+                    queue, await without_disliked_tracks(self.mass, owner_id, seasonal)
+                )
                 tracks = policy.blend(tracks, gate_tracks(seasonal, snapshot, windows))
         queue_items = [
             build_queue_item(queue_id, x, userid=queue_data.userid) for x in tracks if x.available
@@ -994,7 +1031,7 @@ class QueueLoaderMixin(_PlayerQueuesBase):
                     userid=queue_data.userid,
                     origin=origin_for(artist, track, pin=False),
                 )
-                for track in tracks
+                for track in await family_candidates(queue, tracks)
                 if can_be_enqueued(track)
             ]
             if queue_items:

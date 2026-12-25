@@ -11,6 +11,7 @@ from __future__ import annotations
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import make_mocked_request
+from music_assistant_models.media_items import Track
 
 from music_assistant.controllers.streams.controller import StreamsController
 from tests.controllers.streams.route_rig import (
@@ -46,6 +47,33 @@ def _make_gone(rig: SingleItemRig, what: str) -> None:
         rig.queue_data.session_id = "sess2"
     else:
         rig.ctrl.mass.players.get_output_protocol.return_value = None
+
+
+@pytest.mark.parametrize("route", list(ROUTES))
+async def test_stale_explicit_url_is_refused_before_audio_claim(route: str) -> None:
+    """A device holding the old URL cannot start the blocked item after the switch."""
+    rig = SingleItemRig(b"", duration=180)
+    rig.queue_data.queue.extra_attributes = {"family_mode": True}
+    rig.ctrl.mass.player_queues.flow_stream_finished.return_value = False
+    rig.ctrl._get_flow_start_item.return_value = rig.queue_item
+    rig.queue_item.media_item = Track(
+        item_id=ITEM_ID, name="Song (Explicit)", provider="library", provider_mappings=set()
+    )
+    request = make_mocked_request(
+        "GET",
+        f"/{route}/{SESSION_ID}/{QUEUE_ID}/{ITEM_ID}/{PLAYER_ID}.{rig.fmt}",
+        match_info={
+            "session_id": SESSION_ID,
+            "queue_id": QUEUE_ID,
+            "queue_item_id": ITEM_ID,
+            "player_id": PLAYER_ID,
+            "fmt": rig.fmt,
+        },
+    )
+    with pytest.raises(web.HTTPNotFound) as refusal:
+        await ROUTES[route](rig.ctrl, request)
+    assert "Family Mode" in refusal.value.reason
+    assert rig.ctrl.audio.method_calls == []
 
 
 @pytest.mark.parametrize("route", list(ROUTES))

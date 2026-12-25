@@ -455,6 +455,19 @@ async def test_music_refill_without_seeds_appends_nothing() -> None:
     loader.load.assert_not_awaited()
 
 
+async def test_family_mode_triggers_library_fallback() -> None:
+    """An explicit-only similar batch must leave AUTO mode a chance to find other music."""
+    loader = _loader(_queue_item(_track()), seeds=[_track()])
+    loader.get.return_value.extra_attributes = {"family_mode": True}
+    loader._autoplay.resolve_mode.return_value = AutoplayMode.AUTO
+    loader._autoplay.get_library_tracks = AsyncMock(return_value=[])
+    loader._get_similar_tracks = AsyncMock(return_value=[_track("explicit")])
+    loader.mass.music.recency.snapshot = AsyncMock(return_value=MagicMock())
+    await QueueLoaderMixin._fill_autoplay_music_tracks(loader, "q1")
+    loader._autoplay.get_library_tracks.assert_awaited_once()
+    loader.load.assert_not_awaited()
+
+
 async def test_auto_music_refill_falls_back_to_library_after_provider_failure() -> None:
     """AUTO mode falls back to library tracks when similar-track providers fail."""
     loader = _loader(_queue_item(_track()), seeds=[_track()])

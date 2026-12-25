@@ -7,6 +7,7 @@ import functools
 import random
 from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine
 from contextlib import ExitStack, asynccontextmanager
+from copy import copy
 from typing import TYPE_CHECKING, Any, Concatenate, Protocol, TypedDict, TypeGuard, overload
 
 from music_assistant_models.enums import MediaType, PlaybackState, PlayerType, SleepTimerMode
@@ -28,6 +29,7 @@ from music_assistant.controllers.player_queues.constants import (
 )
 from music_assistant.controllers.players.constants import SwitchedOffAction
 from music_assistant.helpers.external_ids import external_item_id, parse_external_item_id
+from music_assistant.helpers.family_mode import remember_track_flags
 
 if TYPE_CHECKING:
     from contextlib import AbstractContextManager
@@ -297,6 +299,9 @@ def build_queue_item(
     queue_item.origin = origin
     queue_item.userid = userid
     if isinstance(queue_item.media_item, Track):
+        if remember_track_flags(queue_item):
+            # Preserve the evidence on a listing shared by repeated picks.
+            queue_item.media_item = copy(queue_item.media_item)
         # the list-row artwork is already captured on QueueItem.image, so dropping the
         # track's metadata here does not lose anything the queue listing still needs
         queue_item.media_item.metadata = MediaItemMetadata()

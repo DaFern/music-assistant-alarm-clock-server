@@ -608,6 +608,16 @@ Close choices keep some randomness, and Smart Fades still decides the actual tra
 
 ## Track Resolution
 
+The per-queue `player_queues/family_mode` switch defaults to off and travels with the
+player's settings, not the account or transferred content. Standard mode skips tracks
+marked explicit, labelled “explicit” in the title/version, or matching an English
+profanity list in available plain or timed lyrics. Unknown ratings and missing lyrics
+are allowed. This is a best-effort metadata check, not audio analysis or a guarantee.
+The queue keeps a positive flag when it strips a listing's metadata and checks again
+after resolving the track. Exclusions do not delete items or mark them unavailable.
+The same checks screen Autoplay and managed mix pools before selection. Live radio
+and sources outside Music Assistant's track queue are not filtered.
+
 Non-track media must be expanded into the actual tracks, episodes or books to enqueue
 (`media_resolver.py`). Each source type (artist, album, genre, playlist, podcast, podcast episode,
 audiobook, audiobook collection, finite radio station, browse folder) resolves into a concrete

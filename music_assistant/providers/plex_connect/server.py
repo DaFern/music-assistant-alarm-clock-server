@@ -5,15 +5,22 @@ from __future__ import annotations
 import asyncio
 import logging
 import platform
+import re
 import time
-from collections.abc import Callable
-from typing import TYPE_CHECKING
+from collections.abc import Awaitable, Callable
+from functools import partial
+from typing import TYPE_CHECKING, Any
 
-from aiohttp import web
+import requests
+from aiohttp import ClientError, web
 from music_assistant_models.enums import EventType
+from music_assistant_models.errors import InsufficientPermissions, MediaNotFoundError
+from plexapi.exceptions import BadRequest, NotFound
 
+from music_assistant.controllers.webserver.helpers.auth_middleware import user_auth_context
 from music_assistant.providers.plex.helpers import compute_client_id
 
+from .access import IdentityCheck, PlaybackBinding, PlaybackDenied, authorize
 from .gdm import PlexGDMAdvertiser
 from .playback import PlaybackMixin
 from .plextv import build_version
@@ -23,9 +30,12 @@ from .queue_sync import QueueSyncMixin
 from .timeline import TimelineMixin
 
 if TYPE_CHECKING:
+    from music_assistant_models.auth import User
+
     from music_assistant.providers.plex import PlexProvider
 
 LOGGER = logging.getLogger(__name__)
+type Handler = Callable[[web.Request], Awaitable[web.Response]]
 
 
 class PlayerRemoteInstance:
@@ -173,6 +183,7 @@ class PlexRemoteControlServer(QueueCommandsMixin, PlaybackMixin, QueueSyncMixin,
         self._ma_player_id = ma_player_id
 
         self._unsub_callbacks: list[Callable[..., None]] = []
+        self._reporter_callbacks: list[Callable[[], None]] = []
 
         # Flag to prevent circular updates when we modify the queue ourselves
         self._updating_from_plex = False
@@ -191,9 +202,18 @@ class PlexRemoteControlServer(QueueCommandsMixin, PlaybackMixin, QueueSyncMixin,
         }
         # Multiple players share the provider's authenticated PlexServer. Queue requests
         # must use the advertised player identity without mutating that shared object.
-        self.plex_server = PlayerQueueClient(plex_provider._plex_server, self.headers)
+        self._default_client = PlayerQueueClient(plex_provider._plex_server, self.headers)
+        self._binding: PlaybackBinding | None = None
+        self._command_lock = asyncio.Lock()
+        self._identity_log_times: dict[tuple[str, bool, str], float] = {}
+        self._identity_logs_left = 32
 
         self._setup_routes()
+
+    @property
+    def plex_server(self) -> Any:
+        """Return the account-specific player client for this queue."""
+        return self._binding.client if self._binding else self._default_client
 
     async def start(self) -> None:
         """Start HTTP server and subscribe to MA events."""
@@ -243,7 +263,7 @@ class PlexRemoteControlServer(QueueCommandsMixin, PlaybackMixin, QueueSyncMixin,
             "last_update": time.time(),
         }
 
-        LOGGER.info("Controller %s subscribed for timeline updates", client_id)
+        LOGGER.info("Controller subscribed for timeline updates")
         await self._send_timeline(client_id)
         return web.Response(status=200)
 
@@ -252,7 +272,7 @@ class PlexRemoteControlServer(QueueCommandsMixin, PlaybackMixin, QueueSyncMixin,
         client_id = request.headers.get("X-Plex-Client-Identifier")
         if client_id in self.subscriptions:
             del self.subscriptions[client_id]
-            LOGGER.info("Controller %s unsubscribed", client_id)
+            LOGGER.info("Controller unsubscribed")
         return web.Response(status=200)
 
     async def handle_poll(self, request: web.Request) -> web.Response:
@@ -264,8 +284,20 @@ class PlexRemoteControlServer(QueueCommandsMixin, PlaybackMixin, QueueSyncMixin,
         if client_id and client_id in self.subscriptions:
             self.subscriptions[client_id]["last_update"] = time.time()
 
+        if not command_id.isascii() or not command_id.isdecimal():
+            return web.Response(status=400)
+        viewer = None
+        if self._binding and self._binding.userid and self._ma_player_id:
+            try:
+                with user_auth_context(None):
+                    candidate, _ = await self._authorize(self._ma_player_id, request, "poll")
+                    await candidate.check_owner(self._ma_player_id)
+                    self._check_snapshot(self._ma_player_id)
+                    viewer = candidate
+            except InsufficientPermissions, ClientError, OSError:
+                pass  # Discovery still gets the minimal speaker state.
         timeline_xml = await self._build_timeline_xml(
-            include_metadata=include_metadata, command_id=command_id
+            include_metadata=include_metadata, command_id=command_id, viewer=viewer
         )
         return web.Response(
             text=timeline_xml,
@@ -329,6 +361,206 @@ class PlexRemoteControlServer(QueueCommandsMixin, PlaybackMixin, QueueSyncMixin,
             text=xml, content_type="text/xml", headers={"Access-Control-Allow-Origin": "*"}
         )
 
+    async def _authorize(
+        self, player_id: str, request: web.Request, command: str
+    ) -> tuple[PlaybackBinding, User | None]:
+        """Sample identity checks using only route constants and redacted results."""
+        check = IdentityCheck()
+        try:
+            return await authorize(self.provider, player_id, self.headers, request, check)
+        finally:
+            key = (command, check.credential_present, check.outcome)
+            now = time.monotonic()
+            if self._identity_logs_left and now >= self._identity_log_times.get(key, 0):
+                self._identity_log_times[key] = now + 30
+                self._identity_logs_left -= 1
+                LOGGER.info(
+                    "Plex identity check: command=%s credential_present=%s anonymous=%s "
+                    "invalid=%s caller=%s has_id=%s has_uuid=%s owner_match=%s",
+                    command,
+                    check.credential_present,
+                    check.anonymous_status,
+                    check.invalid_status,
+                    check.caller_status,
+                    check.has_id,
+                    check.has_uuid,
+                    check.outcome,
+                )
+
+    def _guarded(self, handler: Handler, command: str = "playback") -> Handler:
+        """Serialize commands per speaker and authenticate every private queue operation."""
+        starts = handler in (self.handle_play_media, self.handle_create_play_queue)
+        edits = starts or handler == self.handle_refresh_play_queue
+
+        async def dispatch(request: web.Request) -> web.Response:
+            if not (player_id := self._ma_player_id):
+                return web.Response(status=500, text="No player assigned")
+            if (
+                request.headers.get("X-Plex-Target-Client-Identifier", self.client_id)
+                != self.client_id
+            ):
+                return web.Response(status=404)
+            async with self._command_lock:
+                try:
+                    with user_auth_context(None):
+                        binding, user = await self._authorize(player_id, request, command)
+                        if not edits:
+                            return await self._apply_control(handler, request, binding, player_id)
+                        with user_auth_context(user):
+                            async with self._queue_sync_lock:
+                                if not starts:
+                                    self._require_account(binding)
+                                    await binding.check_owner(player_id)
+                                    self._check_snapshot(player_id)
+                                return await self._apply_command(handler, request, binding)
+                except (InsufficientPermissions, BadRequest) as err:
+                    # PlexAPI folds 429 and even upstream 5xx responses into BadRequest.
+                    # Only inspect the status prefix: the rest can contain credentials.
+                    if isinstance(err, BadRequest) and re.match(r"^\((429|5\d\d)\)", str(err)):
+                        LOGGER.warning("Plex server unavailable during playback")
+                        return web.Response(status=502, text="Plex server unavailable")
+                    LOGGER.warning("Plex playback denied: caller or source not authorized")
+                    return web.Response(status=403, text="Playback denied")
+                except MediaNotFoundError as err:
+                    if err.translation_key == "media_not_available_for_user":
+                        LOGGER.warning("Plex playback denied by music source policy")
+                        return web.Response(status=403, text="Playback denied")
+                    return web.Response(status=404, text="Media not found")
+                except NotFound:
+                    return web.Response(status=404, text="Media not found")
+                except ClientError, OSError, requests.RequestException:
+                    LOGGER.warning("Plex server unavailable during playback")
+                    return web.Response(status=502, text="Plex server unavailable")
+                except Exception as err:  # noqa: BLE001 - exceptions may include a credential
+                    LOGGER.error("Plex playback failed (%s)", type(err).__name__)
+                    return web.Response(status=500, text="Internal error")
+
+        return dispatch
+
+    async def _apply_control(
+        self, handler: Handler, request: web.Request, binding: PlaybackBinding, player_id: str
+    ) -> web.Response:
+        """Recheck under the playback lock so queued controls cannot cross owners."""
+        async with (
+            self._queue_sync_lock,
+            self.provider.mass.players.get_group_and_player_lock(player_id),
+        ):
+            self._require_account(binding)
+            user = await binding.check_owner(player_id)
+            self._check_snapshot(player_id)
+            with user_auth_context(user):
+                response = await handler(request)
+        if handler == self.handle_set_parameters and "shuffle" in request.query:
+            # MA applies shuffle asynchronously. Release the locks before reverse sync.
+            await asyncio.sleep(0.2)
+            await self._sync_ma_queue_to_plex()
+        return response
+
+    def _require_account(self, binding: PlaybackBinding) -> None:
+        """Reject commands that would borrow another profile's queue."""
+        if self._binding and not self._binding.same_account(binding):
+            raise PlaybackDenied
+        if not self._binding and binding.userid:
+            raise PlaybackDenied
+
+    def _set_reporters(self, sources: tuple[PlexProvider, ...]) -> None:
+        """Send queue IDs only to the account and section doing the streaming."""
+        for remove in self._reporter_callbacks:
+            remove()
+        self._reporter_callbacks.clear()
+        if not (player_id := self._ma_player_id):
+            return
+        for source in sources:
+            self._reporter_callbacks.append(
+                source.playback_reporter.add_play_queue(
+                    player_id, partial(self._reporter_params, source)
+                )
+            )
+
+    def _reporter_params(
+        self, source: PlexProvider, reported_key: str
+    ) -> tuple[str, dict[str, str]] | None:
+        """Do not attach stale queue identifiers to a different stream."""
+        if not self._ma_player_id or self._updating_from_plex:
+            return None
+        data = self.provider.mass.player_queues.queue_data_or_none(self._ma_player_id)
+        if (
+            not data
+            or not data.queue.current_item
+            or data.queue.current_item.userid != data.userid
+            or self._item_ids(self._ma_player_id) != self._bound_item_ids
+            or (not self._binding and not self._public_queue(self._ma_player_id))
+        ):
+            return None
+        media = data.queue.current_item.media_item
+        if self._binding and (
+            data.userid != self._binding.userid
+            or not any(p is source for p in self._binding.sources)
+        ):
+            return None
+        if (
+            not media
+            or not (key := self._queue_key(media))
+            or key != reported_key
+            or not any(
+                m.provider_instance == source.instance_id and m.item_id == key
+                for m in media.provider_mappings
+            )
+        ):
+            return None
+        return self.client_id, self._play_queue_params()
+
+    async def _apply_command(
+        self, handler: Handler, request: web.Request, binding: PlaybackBinding
+    ) -> web.Response:
+        """Publish new queue identifiers and their account together, only on success."""
+        previous = (
+            self._binding,
+            self.play_queue_id,
+            self.play_queue_version,
+            self.play_queue_item_ids,
+            self._bound_item_ids,
+        )
+        player_id = self._ma_player_id
+        if not player_id:
+            raise PlaybackDenied
+        if (
+            handler == self.handle_refresh_play_queue
+            and not self._binding
+            and not (
+                binding.userid is None and self._public_queue(player_id) and self._bound_item_ids
+            )
+        ):
+            raise PlaybackDenied
+        previous_ids = self._item_ids(player_id)
+        self._binding = binding
+        self._updating_from_plex = True
+        committed = False
+        try:
+            response = await handler(request)
+            if response.status == 200:
+                # During an announcement MA can ignore playback without raising, even
+                # if the requested track happens to match the previous selection.
+                current_ids = self._item_ids(player_id)
+                if handler != self.handle_refresh_play_queue and current_ids == previous_ids:
+                    raise PlaybackDenied
+                self._bound_item_ids = current_ids
+                committed = True
+                self._set_reporters(binding.sources)
+                self._updating_from_plex = False
+                await self._broadcast_timeline()
+            return response
+        finally:
+            if not committed:
+                (
+                    self._binding,
+                    self.play_queue_id,
+                    self.play_queue_version,
+                    self.play_queue_item_ids,
+                    self._bound_item_ids,
+                ) = previous
+            self._updating_from_plex = False
+
     def _setup_routes(self) -> None:
         """Set up all HTTP endpoints."""
         self.app.router.add_get("/", self.handle_root)
@@ -337,19 +569,23 @@ class PlexRemoteControlServer(QueueCommandsMixin, PlaybackMixin, QueueSyncMixin,
         self.app.router.add_get("/player/timeline/unsubscribe", self.handle_unsubscribe)
         self.app.router.add_get("/player/timeline/poll", self.handle_poll)
 
-        self.app.router.add_get("/player/playback/playMedia", self.handle_play_media)
-        self.app.router.add_get("/player/playback/refreshPlayQueue", self.handle_refresh_play_queue)
-        self.app.router.add_get("/player/playback/createPlayQueue", self.handle_create_play_queue)
-        self.app.router.add_get("/player/playback/pause", self.handle_pause)
-        self.app.router.add_get("/player/playback/play", self.handle_play)
-        self.app.router.add_get("/player/playback/stop", self.handle_stop)
-        self.app.router.add_get("/player/playback/skipNext", self.handle_skip_next)
-        self.app.router.add_get("/player/playback/skipPrevious", self.handle_skip_previous)
-        self.app.router.add_get("/player/playback/stepForward", self.handle_step_forward)
-        self.app.router.add_get("/player/playback/stepBack", self.handle_step_back)
-        self.app.router.add_get("/player/playback/seekTo", self.handle_seek_to)
-        self.app.router.add_get("/player/playback/setParameters", self.handle_set_parameters)
-        self.app.router.add_get("/player/playback/skipTo", self.handle_skip_to)
+        commands: dict[str, Handler] = {
+            "playMedia": self.handle_play_media,
+            "refreshPlayQueue": self.handle_refresh_play_queue,
+            "createPlayQueue": self.handle_create_play_queue,
+            "pause": self.handle_pause,
+            "play": self.handle_play,
+            "stop": self.handle_stop,
+            "skipNext": self.handle_skip_next,
+            "skipPrevious": self.handle_skip_previous,
+            "stepForward": self.handle_step_forward,
+            "stepBack": self.handle_step_back,
+            "seekTo": self.handle_seek_to,
+            "setParameters": self.handle_set_parameters,
+            "skipTo": self.handle_skip_to,
+        }
+        for name, handler in commands.items():
+            self.app.router.add_get(f"/player/playback/{name}", self._guarded(handler, name))
 
         self.app.router.add_get("/resources", self.handle_resources)
 
@@ -357,7 +593,8 @@ class PlexRemoteControlServer(QueueCommandsMixin, PlaybackMixin, QueueSyncMixin,
 
     async def _start_http_server(self) -> None:
         """Start the HTTP listener under the lifecycle lock."""
-        self.runner = web.AppRunner(self.app)
+        # Companion sends transient credentials in the request URL.
+        self.runner = web.AppRunner(self.app, access_log=None)
         await self.runner.setup()
 
         self.http_site = web.TCPSite(self.runner, "0.0.0.0", self.port)  # noqa: S104 - LAN listener
@@ -365,11 +602,7 @@ class PlexRemoteControlServer(QueueCommandsMixin, PlaybackMixin, QueueSyncMixin,
         LOGGER.info("Plex remote control server started on HTTP port %s", self.port)
 
         if self._ma_player_id:
-            self._unsub_callbacks.append(
-                self.provider.playback_reporter.add_play_queue(
-                    self._ma_player_id, self._play_queue_params
-                )
-            )
+            self._set_reporters((self.provider,))
             self._unsub_callbacks.append(
                 self.provider.mass.subscribe(
                     self._handle_state_event,
@@ -404,4 +637,13 @@ class PlexRemoteControlServer(QueueCommandsMixin, PlaybackMixin, QueueSyncMixin,
         finally:
             if runner:
                 await runner.cleanup()
+            async with self._queue_sync_lock:
+                self._binding = None
+                self._bound_item_ids = ()
+                self._set_reporters(())
+                self.play_queue_id = None
+                self.play_queue_item_ids = {}
+                self._last_synced_ma_queue_keys = []
+                self._last_synced_ma_queue_length = 0
+                self.subscriptions.clear()
         LOGGER.info("Plex remote control server stopped")

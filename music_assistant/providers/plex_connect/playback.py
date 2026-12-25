@@ -8,17 +8,22 @@ from typing import TYPE_CHECKING
 
 from aiohttp import web
 from music_assistant_models.enums import RepeatMode
+from music_assistant_models.errors import InsufficientPermissions
 
 from .parsing import plex_key_for_item
 
 if TYPE_CHECKING:
     from music_assistant.providers.plex import PlexProvider
 
+    from .access import PlaybackBinding
+
 LOGGER = logging.getLogger(__name__)
 
 
 class PlaybackMixin:
     """Mixin providing playback control command handlers."""
+
+    _binding: PlaybackBinding | None = None
 
     if TYPE_CHECKING:
         provider: PlexProvider
@@ -177,22 +182,29 @@ class PlaybackMixin:
                     return web.Response(status=404, text="Queue is empty")
 
                 for idx, item in enumerate(queue_items):
-                    if plex_key_for_item(item.media_item, self.provider.instance_id) == key:
+                    item_key = (
+                        self._binding.key_for(item.media_item)
+                        if self._binding
+                        else plex_key_for_item(item.media_item, self.provider.instance_id)
+                    )
+                    if item_key == key:
                         ma_index = idx
                         break
 
                 if ma_index is None:
-                    LOGGER.warning("Could not find track with key %s in MA queue", key)
+                    LOGGER.warning("Could not find requested track in MA queue")
                     return web.Response(status=404, text="Track not found in queue")
 
-                LOGGER.info("Skipping to queue index %s (track key: %s)", ma_index, key)
+                LOGGER.info("Skipping to queue index %s", ma_index)
 
             await self.provider.mass.player_queues.play_index(self._ma_player_id, ma_index)
             await self._broadcast_timeline()
             return web.Response(status=200)
 
-        except Exception:
-            LOGGER.exception("Error handling skipTo")
+        except InsufficientPermissions:
+            raise
+        except Exception:  # noqa: BLE001 - keep request details out of errors
+            LOGGER.error("Error handling skipTo")
             return web.Response(status=500, text="Internal error")
         finally:
             self._updating_from_plex = False
@@ -203,7 +215,6 @@ class PlaybackMixin:
             return web.Response(status=200)
 
         self._updating_from_plex = True
-        shuffle_changed = False
         try:
             if "volume" in request.query:
                 volume = int(request.query["volume"])
@@ -215,7 +226,6 @@ class PlaybackMixin:
             if "shuffle" in request.query:
                 shuffle = request.query["shuffle"] == "1"
                 await self.provider.mass.player_queues.set_shuffle(self._ma_player_id, shuffle)
-                shuffle_changed = True
 
             if "repeat" in request.query:
                 repeat_value = int(request.query["repeat"])
@@ -236,12 +246,6 @@ class PlaybackMixin:
         finally:
             self._updating_from_plex = False
 
-        if shuffle_changed:
-            # MA shuffles the queue asynchronously; give it a moment then sync the
-            # new order back to Plex so Plexamp sees the updated play queue.
-            await asyncio.sleep(0.2)
-            await self._sync_ma_queue_to_plex()
-
         return web.Response(status=200)
 
     async def _seek_to_offset_after_playback(self, player_id: str, offset: int) -> None:
@@ -256,6 +260,6 @@ class PlaybackMixin:
             try:
                 await self.provider.mass.players.cmd_seek(player_id, offset // 1000)
             except Exception as e:  # noqa: BLE001 - player provider code, seeking is best effort
-                LOGGER.debug("Could not seek to offset %sms: %s", offset, e)
+                LOGGER.debug("Could not seek to offset %sms: %s", offset, type(e).__name__)
         else:
             LOGGER.warning("Queue not ready for seeking after timeout")

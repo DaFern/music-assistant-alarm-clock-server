@@ -10,16 +10,23 @@ import asyncio
 import logging
 import re
 from typing import TYPE_CHECKING, Any
-from urllib.parse import unquote
 
 from aiohttp import web
 from music_assistant_models.enums import QueueOption
-from plexapi.playqueue import PlayQueue
+from plexapi.exceptions import NotFound
 
-from .parsing import PLEX_FETCH_ERRORS, plex_item_fields
+from music_assistant.controllers.webserver.helpers.auth_middleware import user_auth_context
+
+from .access import PlaybackDenied, local_key, wait_for_media_slot
+from .parsing import plex_item_fields
+from .queue_client import WindowedPlayQueue
 
 if TYPE_CHECKING:
+    from plexapi.playqueue import PlayQueue
+
     from music_assistant.providers.plex import PlexProvider
+
+    from .access import PlaybackBinding
 
 LOGGER = logging.getLogger(__name__)
 
@@ -34,14 +41,16 @@ class QueueCommandsMixin:
 
     if TYPE_CHECKING:
         provider: PlexProvider
-        plex_server: Any
+        _binding: PlaybackBinding | None
         _ma_player_id: str | None
-        _updating_from_plex: bool
         play_queue_id: str | None
         play_queue_version: int
         play_queue_item_ids: dict[int, int]
-        _last_synced_ma_queue_length: int
-        _last_synced_ma_queue_keys: list[str]
+
+        @property
+        def plex_server(self) -> Any:
+            """Return this queue's Plex client."""
+            ...
 
         async def _broadcast_timeline(self) -> None: ...
 
@@ -53,6 +62,8 @@ class QueueCommandsMixin:
             playqueue: PlayQueue,
             selected_offset: int,
             shuffle: bool,
+            binding: PlaybackBinding,
+            anchor: str,
         ) -> None: ...
 
         async def _replace_entire_queue(self, player_id: str, playqueue: PlayQueue) -> None: ...
@@ -65,297 +76,235 @@ class QueueCommandsMixin:
             self, player_id: str, keys: list[str] | None = None
         ) -> list[str]: ...
 
-        async def _sync_ma_queue_to_plex(self) -> None: ...
-
     async def handle_play_media(self, request: web.Request) -> web.Response:
-        """
-        Handle playMedia command from Plex controller.
-
-        Plexamp sends various parameters:
-        - key: The item to play (track, album, playlist, etc.)
-        - containerKey: The container context (play queue)
-        - offset: Starting position in milliseconds
-        - shuffle: Whether to shuffle
-        - repeat: Repeat mode
-        """
-        self._updating_from_plex = True
-        try:
-            key = request.query.get("key")
-            container_key = request.query.get("containerKey")
-            offset = int(request.query.get("offset", 0))
-            shuffle = request.query.get("shuffle", "0") == "1"
-
-            if not key:
-                return web.Response(
-                    status=400, text="Missing required 'key' parameter for playMedia command"
+        """Start the exact selection or the controller's play queue."""
+        if not (key := request.query.get("key")):
+            return web.Response(status=400, text="Missing required 'key' parameter")
+        if not (player_id := self._ma_player_id) or not (binding := self._binding):
+            raise PlaybackDenied
+        container = request.query.get("containerKey", "")
+        shuffle = request.query.get("shuffle") == "1"
+        raw_offset = request.query.get("offset", "0")
+        if not re.fullmatch("[0-9]{1,12}", raw_offset):
+            return web.Response(status=400, text="Invalid offset")
+        offset = int(raw_offset)
+        machine = binding.client.machineIdentifier
+        if binding.userid and not (
+            request.query.get("machineIdentifier")
+            or request.query.get("source")
+            or key.startswith(f"server://{machine}/")
+        ):
+            raise PlaybackDenied
+        key = local_key(key, machine)
+        queue_match = re.fullmatch(r"/playQueues/([0-9]+)(?:\?.*)?", container)
+        if queue_match:
+            try:
+                queue = await self._fetch_full_play_queue(
+                    queue_match[1], claim=binding.identity is not None
+                )
+            except NotFound:
+                queue = None
+            if queue is not None:
+                if str(queue.playQueueID) != queue_match[1] or (
+                    not queue.items and queue.playQueueTotalCount != 0
+                ):
+                    raise PlaybackDenied
+                if queue.items:
+                    return await self._start_queue(queue, shuffle, offset, key)
+            # Only a missing or empty Plex queue warrants a single-item fallback.
+            # Never retry a denied selection or a failure after MA started playing.
+            LOGGER.info("Plex queue unavailable; resolving the requested item")
+        elif container:
+            container_key = local_key(container, machine)
+            if container_key != key:
+                start = await binding.fetch(key)
+                if start.type != "track":
+                    raise PlaybackDenied
+                return await self._create_queue(
+                    await binding.fetch(container_key), shuffle, False, offset, start
                 )
 
-            LOGGER.info(
-                "Received playMedia command - key: %s, containerKey: %s, offset: %sms",
-                key,
-                container_key,
-                offset,
-            )
-
-            player_id = self._ma_player_id
-            if not player_id:
-                return web.Response(status=500, text="No player assigned to this server")
-
-            if container_key and "/playQueues/" in container_key:
-                queue_id_match = re.search(r"/playQueues/(\d+)", container_key)
-                if queue_id_match:
-                    self.play_queue_id = queue_id_match.group(1)
-                    self.play_queue_version = 1
-                    LOGGER.info("Playing from queue: %s starting at %s", container_key, key)
-                    await self._play_from_plex_queue(player_id, container_key, key, shuffle, offset)
-                else:
-                    self.play_queue_id = None
-                    self.play_queue_item_ids = {}
-                    media = await self._resolve_plex_item(key)
-                    await self.provider.mass.player_queues.play_media(
-                        queue_id=player_id,
-                        media=media,
-                        option=QueueOption.REPLACE,
-                        shuffle=shuffle,
-                    )
-            elif container_key:
+        item = await binding.fetch(key)
+        if queue_match and item.type != "track":
+            raise PlaybackDenied
+        if item.type in ("playlist", "album", "artist"):
+            return await self._create_queue(item, shuffle, False, offset)
+        if item.type != "track":
+            raise PlaybackDenied
+        track = await binding.track(item)
+        async with self.provider.mass.players.get_group_and_player_lock(player_id):
+            with user_auth_context(await binding.check_access(player_id)):
                 self.play_queue_id = None
                 self.play_queue_item_ids = {}
-                media_to_play = await self._resolve_plex_item(container_key)
                 await self.provider.mass.player_queues.play_media(
-                    queue_id=player_id,
-                    media=media_to_play,
-                    option=QueueOption.REPLACE,
-                    shuffle=shuffle,
+                    queue_id=player_id, media=track, option=QueueOption.REPLACE, shuffle=shuffle
                 )
-            else:
-                self.play_queue_id = None
-                self.play_queue_item_ids = {}
-                media = await self._resolve_plex_item(key)
-                await self.provider.mass.player_queues.play_media(
-                    queue_id=player_id,
-                    media=media,
-                    option=QueueOption.REPLACE,
-                    shuffle=shuffle,
-                )
-
-            # Always sync shuffle state so that a previously enabled MA shuffle
-            # does not reorder an unshuffled Plex queue.
-            await self.provider.mass.player_queues.set_shuffle(player_id, shuffle)
-
-            if offset > 0:
-                await self._seek_to_offset_after_playback(player_id, offset)
-
-            await self._broadcast_timeline()
-            return web.Response(status=200)
-
-        except Exception:
-            LOGGER.exception("Error handling playMedia")
-            return web.Response(status=500, text="Internal error")
-        finally:
-            self._updating_from_plex = False
+                binding.check_applied(player_id, [track])
+                self._remember_synced_queue(player_id)
+                if offset > 0:
+                    await self._seek_to_offset_after_playback(player_id, offset)
+        return web.Response(status=200)
 
     async def handle_create_play_queue(self, request: web.Request) -> web.Response:
-        """
-        Handle createPlayQueue command from Plex controller.
-
-        Creates a new play queue from a URI (album, playlist, artist tracks, etc.)
-        and optionally applies shuffle.
-        """
-        self._updating_from_plex = True
-        try:
-            uri = request.query.get("uri")
-            shuffle = request.query.get("shuffle", "0") == "1"
-            continuous = request.query.get("continuous", "0") == "1"
-
-            if not uri:
-                return web.Response(status=400, text="Missing 'uri' parameter")
-
-            LOGGER.info("Received createPlayQueue command - uri: %s, shuffle: %s", uri, shuffle)
-
-            player_id = self._ma_player_id
-            if not player_id:
-                return web.Response(status=500, text="No player assigned to this server")
-
-            def create_queue() -> PlayQueue:
-                item = self.plex_server.fetchItem(uri)
-                return PlayQueue.create(
-                    self.plex_server,
-                    item,
-                    shuffle=1 if shuffle else 0,
-                    continuous=1 if continuous else 0,
-                )
-
-            playqueue = await asyncio.to_thread(create_queue)
-
-            if playqueue is not None and playqueue.items:
-                self.play_queue_id = str(playqueue.playQueueID)
-                self.play_queue_version = 1
-
-                self._cap_playqueue_items(playqueue, list(playqueue.items))
-
-                LOGGER.info(
-                    "Created play queue %s with %s items", self.play_queue_id, len(playqueue.items)
-                )
-
-                self.play_queue_item_ids = {}
-                # A created queue may select a mid-queue item (e.g. a single track expanded
-                # to its album context), so start playback at the selected item.
-                selected_index = self._selected_item_index(playqueue)
-                first_item = playqueue.items[selected_index]
-                first_track_key, first_play_queue_item_id = plex_item_fields(first_item)
-
-                if not first_track_key:
-                    LOGGER.error("No valid first track in created play queue")
-                    return web.Response(status=500, text="Failed to load tracks from play queue")
-
-                try:
-                    first_track = await self.provider.get_track(first_track_key)
-                    LOGGER.info("Starting playback with first track: %s", first_track.name)
-
-                    if first_play_queue_item_id:
-                        self.play_queue_item_ids[0] = first_play_queue_item_id
-
-                    await self.provider.mass.player_queues.play_media(
-                        queue_id=player_id,
-                        media=first_track,
-                        option=QueueOption.REPLACE,
-                        # as in _play_from_plex_queue: the tracks that follow are appended in Plex's order
-                        shuffle=False,
-                    )
-
-                    if len(playqueue.items) > 1:
-                        self.provider.mass.create_task(
-                            self._load_remaining_queue_tracks(
-                                player_id, playqueue, selected_index, shuffle
-                            )
-                        )
-
-                    await self._broadcast_timeline()
-                    return web.Response(status=200)
-
-                except Exception:
-                    LOGGER.exception("Error starting playback with first track")
-                    return web.Response(status=500, text="Failed to start playback")
-            else:
-                LOGGER.error("Failed to create play queue or queue is empty")
-                return web.Response(status=500, text="Failed to create play queue")
-
-        except Exception:
-            LOGGER.exception("Error handling createPlayQueue")
-            return web.Response(status=500, text="Internal error")
-        finally:
-            self._updating_from_plex = False
-
-    async def handle_refresh_play_queue(self, request: web.Request) -> web.Response:
-        """
-        Handle refreshPlayQueue command from Plex controller.
-
-        Called when the play queue is modified (items added, removed, reordered).
-        Syncs the updated queue state to MA while preserving current playback.
-        """
-        self._updating_from_plex = True
-        try:
-            play_queue_id = request.query.get("playQueueID")
-
-            if not play_queue_id:
-                return web.Response(status=400, text="Missing 'playQueueID' parameter")
-
-            LOGGER.info(
-                "Received refreshPlayQueue command - playQueueID: %s, params: %s",
-                play_queue_id,
-                dict(request.query),
-            )
-
-            if self.play_queue_id != play_queue_id:
-                LOGGER.warning(
-                    "Refresh requested for queue %s but active queue is %s",
-                    play_queue_id,
-                    self.play_queue_id,
-                )
-                return web.Response(
-                    status=409,
-                    text=(
-                        f"Requested playQueueID {play_queue_id} does not match "
-                        f"active queue {self.play_queue_id}"
-                    ),
-                )
-
-            self.play_queue_version += 1
-
-            playqueue = await self._fetch_full_play_queue(play_queue_id)
-
-            if playqueue is None or not playqueue.items:
-                LOGGER.error("Failed to refresh play queue - queue is empty or not found")
-                return web.Response(status=404, text="Play queue not found")
-
-            player_id = self._ma_player_id
-            if not player_id:
-                LOGGER.error("No player assigned to this server")
-                return web.Response(status=500, text="No player assigned")
-
-            ma_queue = self.provider.mass.player_queues.get(player_id)
-            if not ma_queue:
-                LOGGER.error("MA queue not found for player %s", player_id)
-                return web.Response(status=500, text="MA queue not found")
-
-            current_index = ma_queue.current_index
-            ma_queue_items = self.provider.mass.player_queues.items(player_id)
-            ma_queue_count = len(ma_queue_items) if ma_queue_items else 0
-
-            LOGGER.debug(
-                "Queue refresh: Current index=%s, MA has %s items, Plex has %s items",
-                current_index,
-                ma_queue_count,
-                len(playqueue.items),
-            )
-
-            if current_index is None:
-                LOGGER.debug("No track currently playing, replacing entire queue")
-                await self._replace_entire_queue(player_id, playqueue)
-            else:
-                LOGGER.debug(
-                    "Track at index %s is playing, replacing only items after current track",
-                    current_index,
-                )
-                await self._replace_remaining_queue(player_id, playqueue, current_index)
-
-            # Sync shuffle state from Plex to MA.
-            await self.provider.mass.player_queues.set_shuffle(
-                player_id, playqueue.playQueueShuffled
-            )
-
-            LOGGER.info(
-                "Refreshed play queue %s - now has %s items", play_queue_id, len(playqueue.items)
-            )
-
-            self._remember_synced_queue(player_id)
-
-            return web.Response(status=200)
-
-        except Exception:
-            LOGGER.exception("Error handling refreshPlayQueue")
-            return web.Response(status=500, text="Internal error")
-        finally:
-            self._updating_from_plex = False
-
-    async def _play_single_track(self, player_id: str, key: str) -> None:
-        """
-        Resolve a single Plex track key and play it as a fresh (replaced) queue.
-
-        Used as the fallback whenever loading a full Plex play queue fails.
-
-        :param player_id: The Music Assistant player ID.
-        :param key: The Plex track key to play.
-        """
-        track = await self.provider.get_track(key)
-        await self.provider.mass.player_queues.play_media(
-            queue_id=player_id,
-            media=track,
-            option=QueueOption.REPLACE,
+        """Create a queue under the verified Plex account."""
+        if not (uri := request.query.get("uri")):
+            return web.Response(status=400, text="Missing 'uri' parameter")
+        if not (binding := self._binding):
+            raise PlaybackDenied
+        machine = binding.client.machineIdentifier
+        if binding.userid and not (
+            request.query.get("machineIdentifier")
+            or request.query.get("source")
+            or uri.startswith(f"server://{machine}/")
+        ):
+            raise PlaybackDenied
+        raw_offset = request.query.get("offset", "0")
+        if not re.fullmatch("[0-9]{1,12}", raw_offset):
+            return web.Response(status=400, text="Invalid offset")
+        item = await binding.fetch(local_key(uri, machine))
+        start = None
+        if key := request.query.get("key"):
+            start_key = local_key(key, machine)
+            start = item if start_key == item.key else await binding.fetch(start_key)
+            if start.type != "track" or (item.type == "track" and item.key != start_key):
+                raise PlaybackDenied
+        return await self._create_queue(
+            item,
+            request.query.get("shuffle") == "1",
+            request.query.get("continuous") == "1",
+            int(raw_offset),
+            start,
         )
 
-    async def _fetch_full_play_queue(self, queue_id: str) -> PlayQueue | None:
+    async def handle_refresh_play_queue(self, request: web.Request) -> web.Response:
+        """Refresh the same owner's queue while preserving current playback."""
+        queue_id = request.query.get("playQueueID", "")
+        if not re.fullmatch("[0-9]+", queue_id):
+            return web.Response(status=400, text="Invalid playQueueID")
+        if self.play_queue_id != queue_id:
+            return web.Response(status=409, text="Play queue changed")
+        if not (player_id := self._ma_player_id) or not (binding := self._binding):
+            raise PlaybackDenied
+        playqueue = await self._fetch_full_play_queue(queue_id)
+        if playqueue is None or not playqueue.items:
+            return web.Response(status=404, text="Play queue not found")
+        if str(playqueue.playQueueID) != queue_id or (
+            playqueue.playQueueVersion and playqueue.playQueueVersion < self.play_queue_version
+        ):
+            raise PlaybackDenied
+        binding.validate_queue(playqueue)
+        await binding.check_owner(player_id)
+        if not (ma_queue := self.provider.mass.player_queues.get(player_id)):
+            return web.Response(status=404, text="MA queue not found")
+        self.play_queue_version = playqueue.playQueueVersion or self.play_queue_version + 1
+        if ma_queue.current_index is None:
+            await self._replace_entire_queue(player_id, playqueue)
+        else:
+            await self._replace_remaining_queue(player_id, playqueue, ma_queue.current_index)
+        self._mirror_shuffle(player_id, playqueue.playQueueShuffled)
+        self._remember_synced_queue(player_id)
+        return web.Response(status=200)
+
+    async def _create_queue(
+        self, item: Any, shuffle: bool, continuous: bool, offset: int, start: Any = None
+    ) -> web.Response:
+        """Expand containers on PMS so each track is checked against its own section."""
+        await wait_for_media_slot()
+        playqueue = await asyncio.to_thread(
+            WindowedPlayQueue.create,
+            self.plex_server,
+            item,
+            startItem=start,
+            shuffle=int(shuffle),
+            continuous=int(continuous),
+        )
+        if playqueue is None or not playqueue.items:
+            return web.Response(status=404, text="Empty Plex queue")
+        if playqueue.playQueueTotalCount and len(playqueue.items) < min(
+            MAX_QUEUE_ITEMS, playqueue.playQueueTotalCount
+        ):
+            if not self._binding:
+                raise PlaybackDenied
+            self._binding.validate_queue(playqueue)
+            created_id = str(playqueue.playQueueID)
+            selected_id = playqueue.playQueueSelectedItemID
+            version = playqueue.playQueueVersion
+            playqueue = await self._fetch_full_play_queue(created_id)
+            if playqueue is None or not playqueue.items:
+                return web.Response(status=404, text="Empty Plex queue")
+            if (
+                str(playqueue.playQueueID) != created_id
+                or playqueue.playQueueSelectedItemID != selected_id
+                or playqueue.playQueueVersion != version
+            ):
+                raise PlaybackDenied
+        self._cap_playqueue_items(playqueue, list(playqueue.items))
+        requested = start.key if start is not None else item.key if item.type == "track" else None
+        return await self._start_queue(playqueue, shuffle, offset, requested)
+
+    async def _start_queue(
+        self, playqueue: PlayQueue, shuffle: bool, offset: int, requested: str | None = None
+    ) -> web.Response:
+        """Play the selection immediately and append the verified window in Plex order."""
+        if not (player_id := self._ma_player_id) or not (binding := self._binding):
+            raise PlaybackDenied
+        binding.validate_queue(playqueue)
+        selected = self._selected_item_index(playqueue)
+        item = playqueue.items[selected]
+        if requested and item.key != requested:
+            # Legacy clients can name the album or playlist rather than its selection.
+            # Require that exact container as the origin, not just any playable track.
+            origin = playqueue.playQueueSourceURI or ""
+            if local_key(origin, binding.client.machineIdentifier) != requested or (
+                await binding.fetch(requested)
+            ).type not in ("album", "artist", "playlist"):
+                raise PlaybackDenied
+        track = await binding.track(item)
+        _, item_id = plex_item_fields(item)
+        self.play_queue_id = str(playqueue.playQueueID)
+        self.play_queue_version = playqueue.playQueueVersion or 1
+        self.play_queue_item_ids = {0: item_id} if item_id else {}
+
+        # Even shuffled queues arrive in playback order. Re-expanding a playlist
+        # through one source would assign every section to that source's account.
+        queues = self.provider.mass.player_queues
+        async with self.provider.mass.players.get_group_and_player_lock(player_id):
+            with user_auth_context(await binding.check_access(player_id)):
+                await queues.play_media(
+                    queue_id=player_id, media=track, option=QueueOption.REPLACE, shuffle=False
+                )
+                binding.check_applied(player_id, [track])
+                items = queues.items(player_id)
+                if offset > 0:
+                    await self._seek_to_offset_after_playback(player_id, offset)
+        effective_shuffle = playqueue.playQueueShuffled or shuffle
+        if items and len(playqueue.items) > 1:
+            self.provider.mass.create_task(
+                self._load_remaining_queue_tracks(
+                    player_id,
+                    playqueue,
+                    selected,
+                    effective_shuffle,
+                    binding,
+                    items[0].queue_item_id,
+                )
+            )
+        else:
+            self._mirror_shuffle(player_id, effective_shuffle)
+            self._remember_synced_queue(player_id)
+        return web.Response(status=200)
+
+    def _mirror_shuffle(self, player_id: str, enabled: bool) -> None:
+        """Display Plex's shuffle state without reshuffling its already ordered queue."""
+        queues = self.provider.mass.player_queues
+        if (queue := queues.get(player_id)) and queue.shuffle_enabled != enabled:
+            queue.shuffle_enabled = enabled
+            queue.smart_shuffle_active = queues.is_smart_shuffle_active(queue)
+            queues.signal_update(player_id)
+
+    async def _fetch_full_play_queue(
+        self, queue_id: str, *, claim: bool = False
+    ) -> PlayQueue | None:
         """
         Fetch a PlayQueue, paginating past the server's per-request window cap.
 
@@ -365,15 +314,18 @@ class QueueCommandsMixin:
         selected item, or the queue is exhausted.
 
         :param queue_id: The Plex PlayQueue ID to fetch.
+        :param claim: Transfer control only for a verified account's initial handoff.
         :return: A PlayQueue whose items list contains the tracks (capped), or None.
         """
         page_size = 200
         plex_server = self.plex_server
 
         def fetch_initial() -> PlayQueue:
-            # own=True transfers ownership of this queue to MA so we can control it fully.
-            return PlayQueue.get(plex_server, playQueueID=queue_id, own=True, window=page_size)
+            return WindowedPlayQueue.get(
+                plex_server, playQueueID=queue_id, own=claim, window=page_size
+            )
 
+        await wait_for_media_slot()
         playqueue = await asyncio.to_thread(fetch_initial)
 
         # Avoid truthiness checks on the PlayQueue object: plexapi's __len__ returns
@@ -383,7 +335,9 @@ class QueueCommandsMixin:
             return playqueue
 
         all_items = list(playqueue.items)
-        seen_ids = {item.playQueueItemID for item in all_items}
+        seen_ids = {vars(item).get("playQueueItemID") for item in all_items}
+        if None in seen_ids or len(seen_ids) != len(all_items):
+            raise PlaybackDenied
 
         # Anchor pagination and capping on the selected item rather than the queue head,
         # so a selection past MAX_QUEUE_ITEMS is never truncated away.
@@ -399,10 +353,9 @@ class QueueCommandsMixin:
             last_id = all_items[-1].playQueueItemID
 
             def fetch_next(_last_id: int = last_id) -> PlayQueue | None:
-                # own=False — we already claimed ownership on the first fetch.
                 # includeBefore=False — only items strictly after center are returned.
                 try:
-                    return PlayQueue.get(
+                    return WindowedPlayQueue.get(
                         plex_server,
                         playQueueID=queue_id,
                         own=False,
@@ -416,11 +369,26 @@ class QueueCommandsMixin:
                     # forward-only page; treat such a page as the end of pagination.
                     return None
 
-            next_page = await asyncio.to_thread(fetch_next)
+            try:
+                await wait_for_media_slot()
+                next_page = await asyncio.to_thread(fetch_next)
+            except NotFound:
+                # The initial queue existed. Never reinterpret a lost continuation
+                # as permission to start a different, standalone item.
+                raise PlaybackDenied from None
             if next_page is None or not next_page.items:
                 break
+            if any(
+                getattr(next_page, field, None) != getattr(playqueue, field, None)
+                for field in ("playQueueID", "playQueueVersion")
+            ):
+                raise PlaybackDenied
 
-            new_items = [i for i in next_page.items if i.playQueueItemID not in seen_ids]
+            new_items = [
+                i for i in next_page.items if vars(i).get("playQueueItemID") not in seen_ids
+            ]
+            if any(not vars(i).get("playQueueItemID") for i in new_items):
+                raise PlaybackDenied
             if not new_items:
                 break
 
@@ -479,207 +447,3 @@ class QueueCommandsMixin:
                     return index
         selected_offset = getattr(playqueue, "playQueueSelectedItemOffset", 0) or 0
         return selected_offset if 0 <= selected_offset < len(playqueue.items) else 0
-
-    def _source_key_from_play_queue_uri(self, source_uri: str) -> str | None:
-        """
-        Extract a Plex library key from a playQueueSourceURI string.
-
-        Plex encodes the source as ``library:///directory/ENCODED_PATH``. We decode it
-        to a plain library path that :meth:`_resolve_plex_item` can use.
-
-        :param source_uri: The playQueueSourceURI from a Plex PlayQueue.
-        :return: A Plex library key (e.g. ``/library/playlists/5329``), or None if unparsable.
-        """
-        prefix = "library:///directory/"
-        if not source_uri.startswith(prefix):
-            return None
-
-        path = unquote(source_uri[len(prefix) :]).lstrip("/")
-        if not path:
-            return None
-
-        path = "/" + path.split("?")[0]
-
-        for suffix in ("/children", "/allLeaves", "/items"):
-            if path.endswith(suffix):
-                path = path[: -len(suffix)]
-                break
-
-        return path if path and path != "/" else None
-
-    async def _play_from_shuffled_source(
-        self,
-        player_id: str,
-        source_uri: str,
-        offset: int,
-    ) -> bool:
-        """
-        Load a shuffled PlayQueue's source in original order, then defer shuffle to MA.
-
-        When Plex reports a shuffled PlayQueue the items are already in Plex's shuffled
-        order. Loading them directly would cause MA to shuffle an already-shuffled list.
-        Instead we parse the source URI, load the source collection unshuffled into MA,
-        and schedule a deferred task that applies MA's own shuffle and then recreates the
-        Plex PlayQueue so Plexamp sees the new order.
-
-        :param player_id: The Music Assistant player ID.
-        :param source_uri: The playQueueSourceURI from the Plex PlayQueue.
-        :param offset: Starting position in milliseconds.
-        :return: True if handled, False if the caller should fall back to regular loading.
-        """
-        source_key = self._source_key_from_play_queue_uri(source_uri)
-        if not source_key:
-            return False
-
-        try:
-            LOGGER.info(
-                "Shuffled queue detected — loading source in original order: %s", source_key
-            )
-            source_media = await self._resolve_plex_item(source_key)
-            await self.provider.mass.player_queues.play_media(
-                queue_id=player_id,
-                media=source_media,
-                option=QueueOption.REPLACE,
-                # the deferred task below applies MA's shuffle; loading the source already
-                # shuffled would leave the queue's own order out of step with the Plex one
-                shuffle=False,
-            )
-            if offset > 0:
-                await self._seek_to_offset_after_playback(player_id, offset)
-            await self._broadcast_timeline()
-
-            async def _apply_shuffle_deferred() -> None:
-                await self.provider.mass.player_queues.set_shuffle(player_id, True)
-                await asyncio.sleep(0.2)
-                await self._sync_ma_queue_to_plex()
-
-            self.provider.mass.create_task(
-                _apply_shuffle_deferred(), task_name=f"plex_apply_shuffle_{player_id}"
-            )
-            return True
-        except Exception as e:  # noqa: BLE001 - any failure falls back to the queue as sent
-            LOGGER.debug("Could not resolve source for shuffled queue, falling back: %s", e)
-            return False
-
-    async def _resolve_plex_item(self, key: str) -> Any:
-        """
-        Resolve a Plex key to a Music Assistant media item.
-
-        :param key: The Plex key to resolve.
-        """
-        if "/library/metadata/" in key:
-            try:
-                return await self.provider.get_track(key)
-            except PLEX_FETCH_ERRORS as exc:
-                LOGGER.debug("Failed to resolve Plex item as track for key '%s': %s", key, exc)
-
-            try:
-                return await self.provider.get_album(key)
-            except PLEX_FETCH_ERRORS as exc:
-                LOGGER.debug("Failed to resolve Plex item as album for key '%s': %s", key, exc)
-
-            try:
-                return await self.provider.get_artist(key)
-            except PLEX_FETCH_ERRORS:
-                raise ValueError(f"Could not resolve Plex item: {key}") from None
-
-        elif "/playlists/" in key:
-            return await self.provider.get_playlist(key)
-        else:
-            raise ValueError(f"Unknown Plex key format: {key}")
-
-    async def _play_from_plex_queue(
-        self,
-        player_id: str,
-        container_key: str,
-        starting_key: str | None,
-        shuffle: bool,
-        offset: int,
-    ) -> None:
-        """
-        Fetch a Plex PlayQueue and start playback, loading remaining tracks in the background.
-
-        :param player_id: The Music Assistant player ID.
-        :param container_key: The Plex container key (e.g. /playQueues/123).
-        :param starting_key: Fallback track key if queue fetch fails.
-        :param shuffle: Whether shuffle is enabled.
-        :param offset: Starting position in milliseconds.
-        """
-        try:
-            LOGGER.info("Fetching play queue: %s", container_key)
-
-            queue_id_match = re.search(r"/playQueues/(\d+)", container_key)
-            if not queue_id_match:
-                raise ValueError(f"Invalid container_key format: {container_key}")  # noqa: TRY301 - handled by except below
-
-            queue_id = queue_id_match.group(1)
-
-            playqueue = await self._fetch_full_play_queue(queue_id)
-
-            if playqueue is not None and playqueue.items:
-                selected_offset = self._selected_item_index(playqueue)
-                LOGGER.info("PlayQueue selected item index: %s", selected_offset)
-
-                # When Plex reports a shuffled queue, load the original source into MA
-                # unshuffled and let MA apply its own shuffle, then propagate back to Plex.
-                if playqueue.playQueueShuffled and getattr(playqueue, "playQueueSourceURI", None):
-                    if await self._play_from_shuffled_source(
-                        player_id, playqueue.playQueueSourceURI, offset
-                    ):
-                        return
-
-                self.play_queue_item_ids = {}
-
-                first_item = playqueue.items[selected_offset]
-                first_track_key, first_play_queue_item_id = plex_item_fields(first_item)
-
-                if not first_track_key:
-                    LOGGER.error("No valid first track in play queue")
-                    if starting_key:
-                        await self._play_single_track(player_id, starting_key)
-                    return
-
-                try:
-                    first_track = await self.provider.get_track(first_track_key)
-                    LOGGER.info("Starting playback with first track: %s", first_track.name)
-
-                    if first_play_queue_item_id:
-                        self.play_queue_item_ids[0] = first_play_queue_item_id
-
-                    await self.provider.mass.player_queues.play_media(
-                        queue_id=player_id,
-                        media=first_track,
-                        option=QueueOption.REPLACE,
-                        # Plex owns the order and a shuffled play queue already arrives
-                        # shuffled, so the remaining tracks must be appended to an unshuffled
-                        # queue; _load_remaining_queue_tracks sets the flag once they landed
-                        shuffle=False,
-                    )
-
-                    if offset > 0:
-                        await self._seek_to_offset_after_playback(player_id, offset)
-
-                    await self._broadcast_timeline()
-
-                    # Use the queue's own shuffle flag as the authoritative state,
-                    # falling back to the request parameter if not set.
-                    effective_shuffle = playqueue.playQueueShuffled or shuffle
-                    self.provider.mass.create_task(
-                        self._load_remaining_queue_tracks(
-                            player_id, playqueue, selected_offset, effective_shuffle
-                        )
-                    )
-
-                except Exception:
-                    LOGGER.exception("Error starting playback with first track")
-                    if starting_key:
-                        await self._play_single_track(player_id, starting_key)
-            else:
-                LOGGER.error("Play queue is empty or could not be fetched")
-                if starting_key:
-                    await self._play_single_track(player_id, starting_key)
-
-        except Exception:
-            LOGGER.exception("Error playing from queue")
-            if starting_key:
-                await self._play_single_track(player_id, starting_key)

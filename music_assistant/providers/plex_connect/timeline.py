@@ -16,11 +16,15 @@ from .parsing import plex_key_for_item
 if TYPE_CHECKING:
     from music_assistant.providers.plex import PlexProvider
 
+    from .access import PlaybackBinding
+
 LOGGER = logging.getLogger(__name__)
 
 
 class TimelineMixin:
     """Mixin providing timeline building and broadcasting."""
+
+    _binding: PlaybackBinding | None = None
 
     if TYPE_CHECKING:
         provider: PlexProvider
@@ -30,6 +34,12 @@ class TimelineMixin:
         play_queue_version: int
         play_queue_item_ids: dict[int, int]
         _ma_player_id: str | None
+        _updating_from_plex: bool
+        _bound_item_ids: tuple[str, ...]
+
+        def _public_queue(self, player_id: str) -> bool: ...
+
+        def _item_ids(self, player_id: str) -> tuple[str, ...]: ...
 
     def _resolve_plex_state(self, player: Any, queue: Any) -> str:
         """
@@ -89,7 +99,11 @@ class TimelineMixin:
         :param queue: The MA queue object.
         :return: List of timeline attribute strings.
         """
-        key = plex_key_for_item(track, self.provider.instance_id)
+        key = (
+            self._binding.key_for(track)
+            if self._binding
+            else plex_key_for_item(track, self.provider.instance_id)
+        )
         if not key:
             return []
         rating_key = key.split("/")[-1]
@@ -135,13 +149,17 @@ class TimelineMixin:
         return attrs
 
     async def _build_timeline_xml(
-        self, include_metadata: bool = False, command_id: str = "0"
+        self,
+        include_metadata: bool = False,
+        command_id: str = "0",
+        viewer: PlaybackBinding | None = None,
     ) -> str:
         """
         Build timeline XML from current Music Assistant player state.
 
         :param include_metadata: Whether to include metadata in the timeline.
         :param command_id: The command ID for the timeline response.
+        :param viewer: Verified account for this poll, never inferred from a subscription ID.
         """
         player_id = self._ma_player_id
 
@@ -175,8 +193,33 @@ class TimelineMixin:
             duration = round(track.duration * 1000) if track.duration else 0
             time_ms = round(queue.corrected_elapsed_time * 1000)
 
-            attrs = self._build_timeline_attributes(
-                track, state, duration, time_ms, volume, shuffle, repeat, controllable, queue
+            # An unauthenticated subscription is sufficient for player state only.
+            # Never send private keys or account-specific queue IDs to its callback.
+            if self._binding and self._binding.userid:
+                visible = (
+                    viewer is not None
+                    and viewer.same_account(self._binding)
+                    and queue.current_item.userid == viewer.userid
+                    and queue.queue_id == player_id
+                    and not self._updating_from_plex
+                )
+            else:
+                visible = (
+                    not self._updating_from_plex
+                    and not queue.current_item.userid
+                    and player_id is not None
+                    and queue.queue_id == player_id
+                    and self._public_queue(player_id)
+                    and (
+                        not self.play_queue_id or self._item_ids(player_id) == self._bound_item_ids
+                    )
+                )
+            attrs = (
+                self._build_timeline_attributes(
+                    track, state, duration, time_ms, volume, shuffle, repeat, controllable, queue
+                )
+                if visible
+                else []
             )
 
             if attrs:
@@ -227,7 +270,7 @@ class TimelineMixin:
                 if resp.status < 400:
                     subscription["last_update"] = time.time()
         except (ClientError, TimeoutError) as e:
-            LOGGER.debug("Failed to send timeline to %s: %s", client_id, e)
+            LOGGER.debug("Failed to send timeline (%s)", type(e).__name__)
 
     def _play_queue_params(self) -> dict[str, str]:
         """

@@ -4,6 +4,24 @@ from __future__ import annotations
 
 from typing import Any
 
+from plexapi.playqueue import PlayQueue
+
+
+class WindowedPlayQueue(PlayQueue):  # type: ignore[misc]
+    """Keep PlexAPI's selected item relative to the returned window."""
+
+    def __getitem__(self, index: Any) -> Any:
+        """Resolve the selection by ID when PlexAPI loads a partial response."""
+        # PlexAPI constructs selectedItem by indexing a window with an absolute
+        # offset. A continuation page may not even contain that selection.
+        if "selectedItem" not in vars(self) and index == self.playQueueSelectedItemOffset:
+            selected = self.playQueueSelectedItemID
+            return next(
+                (i for i in self.items if selected and vars(i).get("playQueueItemID") == selected),
+                None,
+            )
+        return super().__getitem__(index)
+
 
 class PlayerQueueClient:
     """Delegate to a Plex server without changing its shared headers or credentials."""

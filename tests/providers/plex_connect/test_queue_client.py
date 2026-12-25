@@ -17,6 +17,7 @@ from plexapi.playqueue import PlayQueue
 from music_assistant.providers.plex_connect import queue_sync
 from music_assistant.providers.plex_connect.queue_client import PlayerQueueClient
 from music_assistant.providers.plex_connect.server import PlexRemoteControlServer
+from tests.common import set_music_source_access
 
 
 def test_identity_is_request_local_and_keeps_source_credentials() -> None:
@@ -51,7 +52,14 @@ class _PlexServer:
 
     def fetchItem(self, key: str) -> Any:  # noqa: N802
         """Supply the minimum media item metadata used by PlayQueue.create."""
-        return SimpleNamespace(ratingKey=key, key=f"/library/metadata/{key}", listType="audio")
+        rating = int(key.rsplit("/", 1)[-1])
+        return SimpleNamespace(
+            ratingKey=rating,
+            key=f"/library/metadata/{rating}",
+            listType="audio",
+            librarySectionID=1,
+            type="track",
+        )
 
     def query(self, key: str, **kwargs: Any) -> Element:
         """Create or read XML queues, allowing concurrent creates to overlap."""
@@ -83,6 +91,7 @@ class _PlexServer:
                 root,
                 "Track",
                 type="track",
+                librarySectionID="1",
                 title=f"Track {index + 1}",
                 ratingKey=str(index + 1),
                 key=f"/library/metadata/{index + 1}",
@@ -110,13 +119,21 @@ async def test_two_real_player_servers_keep_independent_queues(monkeypatch: Any)
     """Both players can create/read startup queues through the actual plexapi code."""
     base = _PlexServer()
     provider = Mock(instance_id="plex--source")
+    set_music_source_access(provider.mass, {"plex--source": None})
+    provider.mass.get_provider.return_value = provider
     provider._plex_server = base
     provider.mass.players.get_player.return_value = SimpleNamespace(name="Speaker")
+    provider._plex_library.key = 1
     provider.mass.player_queues.items.return_value = [
-        SimpleNamespace(media_item=key) for key in ["1", "2"]
+        SimpleNamespace(media_item=key, queue_item_id=key, userid=None) for key in ["1", "2"]
     ]
-    provider.mass.player_queues.get.return_value = SimpleNamespace(current_index=0)
-    monkeypatch.setattr(queue_sync, "plex_key_for_item", lambda key, _source: key)
+    provider.mass.player_queues.queue_data_or_none.return_value = SimpleNamespace(
+        userid=None, items=provider.mass.player_queues.items.return_value
+    )
+    provider.mass.player_queues.get.return_value = SimpleNamespace(current_index=0, items=2)
+    monkeypatch.setattr(
+        queue_sync, "plex_key_for_item", lambda key, _source: f"/library/metadata/{key}"
+    )
     players = [
         PlexRemoteControlServer(provider, client_id=player, ma_player_id=player)
         for player in ["bedroom", "office"]
@@ -125,11 +142,11 @@ async def test_two_real_player_servers_keep_independent_queues(monkeypatch: Any)
     assert {player.play_queue_id for player in players} == {"1", "2"}
     for player in players:
         assert player.play_queue_item_ids == {0: 100, 1: 101}
-        assert player._last_synced_ma_queue_keys == ["1", "2"]
+        assert player._last_synced_ma_queue_keys == ["/library/metadata/1", "/library/metadata/2"]
         queue_id = player.play_queue_id
         assert queue_id is not None
         fetched = await player._fetch_full_play_queue(queue_id)
         assert fetched is not None
         assert fetched.playQueueID == int(queue_id)
     assert {identity for identity, _key in base.requests} == {"bedroom", "office"}
-    assert all("own=1" in key for _identity, key in base.requests[-2:])
+    assert all("own=0" in key for _identity, key in base.requests[-2:])

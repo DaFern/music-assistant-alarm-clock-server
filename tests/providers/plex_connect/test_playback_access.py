@@ -1,0 +1,874 @@
+"""Companion HTTP routes with synthetic PMS responses and MA's real queue access policy."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+from contextlib import asynccontextmanager
+from types import SimpleNamespace
+from typing import Any
+from unittest.mock import AsyncMock, Mock, patch
+from urllib.parse import urlencode
+from xml.etree.ElementTree import Element, SubElement
+
+import pytest
+from aiohttp.test_utils import make_mocked_request
+from music_assistant_models.auth import User, UserRole
+from music_assistant_models.config_entries import ProviderAccess
+from music_assistant_models.enums import ProviderSharing, QueueOption
+from music_assistant_models.errors import MediaNotFoundError
+from plexapi.exceptions import BadRequest, NotFound, Unauthorized
+from plexapi.playqueue import PlayQueue
+
+from music_assistant.controllers.webserver.helpers.auth_middleware import (
+    get_current_user,
+    user_auth_context,
+)
+from music_assistant.providers.plex.helpers import LIBRARY_TYPE_MUSIC
+from music_assistant.providers.plex.playback_reporter import PlexPlaybackReporter
+from music_assistant.providers.plex_connect import access
+from music_assistant.providers.plex_connect.server import PlexRemoteControlServer
+from tests.common import set_music_source_access
+from tests.controllers.player_queues.test_play_media_access import _controller, _track
+
+KEY = "/library/metadata/43"
+QUEUE = "/playQueues/5?window=200&own=1"
+
+
+def _item(section: int, rating: int = 43, kind: str = "track") -> Any:
+    return SimpleNamespace(
+        key=f"/library/metadata/{rating}" if kind != "playlist" else f"/playlists/{rating}",
+        type=kind,
+        ratingKey=rating,
+        librarySectionID=section,
+        playQueueItemID=rating + 100,
+    )
+
+
+def _queue(*items: Any, shuffled: bool = False) -> Any:
+    return SimpleNamespace(
+        items=list(items),
+        playQueueID=5,
+        playQueueVersion=2,
+        playQueueTotalCount=len(items),
+        playQueueSelectedItemID=items[0].playQueueItemID,
+        playQueueSelectedItemOffset=0,
+        playQueueShuffled=shuffled,
+        playQueueSourceURI="library:///directory/%2Fplaylists%2F12",
+    )
+
+
+def _source(mass: Any, label: str, profile: int, section: int, machine: str = "home") -> Any:
+    instance = f"plex--{label}"
+    return SimpleNamespace(
+        mass=mass,
+        instance_id=instance,
+        _myplex_account=SimpleNamespace(id=profile, uuid=f"uuid-{profile}"),
+        _plex_library=SimpleNamespace(key=section),
+        _plex_server=Mock(machineIdentifier=machine, fetchItem=Mock(return_value=_item(section))),
+        _baseurl="https://configured.invalid",
+        playback_reporter=Mock(spec=PlexPlaybackReporter),
+        _get_library_type=lambda: LIBRARY_TYPE_MUSIC,
+        get_setup_value=lambda _key: str(profile),
+        get_track=AsyncMock(side_effect=lambda key: _track(key, instance, instance)),
+    )
+
+
+def _mock_identity(monkeypatch: pytest.MonkeyPatch) -> Any:
+    """Serve only synthetic account responses from the configured PMS."""
+    http = SimpleNamespace(anonymous=401, invalid=401, status=200, body=None)
+    calls: list[str] = []
+
+    @asynccontextmanager
+    async def get(url: str, *, allow_redirects: bool, headers: Any = None) -> Any:
+        assert not allow_redirects
+        assert url == "https://configured.invalid/user"
+        calls.append(url)
+        profile = (headers or {}).get("X-Plex-Token")
+        if not headers:
+            yield SimpleNamespace(status=http.anonymous)
+        elif profile in ("10", "20", "30", "40"):
+            body = f'<User id="{profile}" uuid="uuid-{profile}"/>'.encode()
+            yield SimpleNamespace(
+                status=http.status, read=AsyncMock(return_value=http.body or body)
+            )
+        else:
+            yield SimpleNamespace(status=http.invalid)
+
+    session = Mock()
+    http.session = session
+    session.return_value.__aenter__ = AsyncMock(return_value=SimpleNamespace(get=get))
+    session.return_value.__aexit__ = AsyncMock(return_value=False)
+    monkeypatch.setattr(access, "ClientSession", session)
+    monkeypatch.setattr(access, "_IDENTITY_LIMIT", AsyncMock())
+    monkeypatch.setattr(access, "_MEDIA_LIMIT", AsyncMock())
+    return http, calls
+
+
+@pytest.fixture
+def home(monkeypatch: pytest.MonkeyPatch) -> Any:
+    """Two adults, a restricted child, and a matching rating key on a different server."""
+    ctrl = _controller()
+    mass = ctrl.mass
+    mass.player_queues = ctrl
+    mass.players.get_player.return_value.configure_mock(player_id="q1", attached_protocols={})
+    mass.players.get_playback_owner.side_effect = lambda player: player
+    mass.players.get_active_queue.return_value = ctrl.get("q1")
+    ctrl.set_shuffle = AsyncMock()
+    users = {
+        name: User(user_id=name, username=name, role=UserRole.USER)
+        for name in ("adult", "other", "child")
+    }
+    mass.webserver.auth.get_user = AsyncMock(side_effect=users.get)
+    sources = [
+        _source(mass, "ordinary", 10, 1),
+        _source(mass, "christmas", 10, 2),
+        _source(mass, "second", 20, 1),
+        _source(mass, "kids", 30, 3),
+        _source(mass, "elsewhere", 10, 2, "away"),
+    ]
+    # Two libraries on this account resolve the same rating key identically.
+    sources[1]._plex_server = sources[0]._plex_server
+    records = {
+        source.instance_id: ProviderAccess(owner=owner, sharing=ProviderSharing.PRIVATE)
+        for source, owner in zip(
+            sources, ("adult", "adult", "other", "child", "adult"), strict=True
+        )
+    }
+    set_music_source_access(mass, records)
+    mass.get_provider_instances.return_value = sources
+    mass.get_provider.side_effect = lambda key, **_kwargs: next(
+        (s for s in sources if s.instance_id == key), None
+    )
+    pending: list[asyncio.Task[Any]] = []
+
+    def schedule(coro: Any, **_kwargs: Any) -> None:
+        pending.append(asyncio.create_task(coro))
+
+    mass.create_task.side_effect = schedule
+    remote = PlexRemoteControlServer(sources[0], ma_player_id="q1", client_id="speaker")
+    monkeypatch.setattr(remote, "_broadcast_timeline", AsyncMock())
+    remote.app.freeze()
+    http, calls = _mock_identity(monkeypatch)
+
+    async def send(
+        profile: str | None = "10", command: str = "playMedia", headers: Any = None, **query: str
+    ) -> Any:
+        if command == "playMedia":
+            query.setdefault("key", KEY)
+            query.setdefault("machineIdentifier", "home")
+        if profile is not None:
+            query["token"] = profile
+        path = f"/player/playback/{command}?{urlencode(query)}"
+        request = make_mocked_request("GET", path, headers=headers or {})
+        match = await remote.app.router.resolve(request)
+        return await match.handler(request)
+
+    return SimpleNamespace(
+        ctrl=ctrl,
+        data=ctrl._queue_data["q1"],
+        remote=remote,
+        records=records,
+        sources=sources,
+        users=users,
+        pending=pending,
+        send=send,
+        calls=calls,
+        http=http,
+    )
+
+
+async def test_anonymous_reproduction_and_owner_playback(home: Any) -> None:
+    """Reproduce #5, then verify exact source, queue owner and item history via HTTP."""
+    ordinary, christmas, other = home.sources[:3]
+    with pytest.raises(MediaNotFoundError) as error:
+        await home.ctrl.play_media("q1", await christmas.get_track(KEY), QueueOption.REPLACE)
+    assert error.value.translation_key == "media_not_available_for_user"
+    for caller, source, user in [
+        ("10", ordinary, "adult"),
+        ("10", christmas, "adult"),
+        ("20", other, "other"),
+    ]:
+        server = other._plex_server if caller == "20" else ordinary._plex_server
+        server.fetchItem.return_value = _item(source._plex_library.key)
+        response = await home.send(caller, address="untrusted.invalid", port="80")
+        assert response.status == 200
+        assert home.data.userid == user
+        assert [
+            (i.userid, i.media_item.provider, i.media_item.item_id) for i in home.data.items
+        ] == [(user, source.instance_id, KEY)]
+        assert get_current_user() is None
+    assert len(home.calls) == 9
+    home.sources[-1].get_track.assert_not_awaited()
+
+
+async def test_identity_checks_use_advertised_speaker_only(home: Any) -> None:
+    """All identity probes use the same MA client, independent of caller headers."""
+    assert (await home.send(headers={"X-Plex-Client-Identifier": "phone"})).status == 200
+    assert home.http.session.call_args.kwargs["headers"] == {
+        "Accept": "application/xml",
+        "X-Plex-Client-Identifier": "speaker",
+        "X-Plex-Product": "Music Assistant",
+    }
+
+
+async def test_identity_diagnostics_exclude_request_and_response_values(
+    home: Any, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Even rejected credentials and unexpected identity XML only produce safe fields."""
+    caplog.set_level(logging.INFO, logger="music_assistant.providers.plex_connect.server")
+    home.http.body = b'<User id="12345678" title="private-title" authToken="xml-secret"/>'
+    assert (await home.send(address="private-host", title="private-song")).status == 403
+    assert (await home.send(None, "pause", {"X-Plex-Token": "header-secret"})).status == 403
+    assert (await home.send("query-secret", "refreshPlayQueue")).status == 403
+    assert (await home.send(None, "pause")).status == 403
+    assert [m for m in caplog.messages if m.startswith("Plex identity check:")] == [
+        "Plex identity check: command=playMedia credential_present=True anonymous=401 "
+        "invalid=401 caller=200 has_id=True has_uuid=False owner_match=unverified",
+        "Plex identity check: command=pause credential_present=True anonymous=401 "
+        "invalid=401 caller=401 has_id=None has_uuid=None owner_match=unverified",
+        "Plex identity check: command=refreshPlayQueue credential_present=True anonymous=401 "
+        "invalid=401 caller=401 has_id=None has_uuid=None owner_match=unverified",
+        "Plex identity check: command=pause credential_present=False anonymous=None "
+        "invalid=None caller=None has_id=None has_uuid=None owner_match=unverified",
+    ]
+    for marker in ("private-", "12345678", "xml-secret", "header-secret", "query-secret"):
+        assert marker not in caplog.text
+    assert len(home.calls) == 9
+
+
+async def test_identity_diagnostics_limit_logs_without_skipping_verification(
+    home: Any, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Repeated polls are quiet but still checked, including when the account changes."""
+    caplog.set_level(logging.INFO, logger="music_assistant.providers.plex_connect.server")
+    assert (await home.send()).status == 200
+    home.ctrl.mass.players.get_player.return_value.group_volume = 40
+    with patch("music_assistant.providers.plex_connect.server.time") as clock:
+        for now, profile in [(0, "10"), (1, "10"), (2, "40"), (30, "10"), (31, "10")]:
+            clock.monotonic.return_value = now
+            request = make_mocked_request("GET", f"/player/timeline/poll?token={profile}")
+            assert (await home.remote.handle_poll(request)).status == 200
+    lines = [m for m in caplog.messages if m.startswith("Plex identity check:")]
+    assert len(lines) == 4
+    assert "command=playMedia" in lines[0]
+    assert all("command=poll" in line for line in lines[1:])
+    assert lines[1].endswith("has_id=True has_uuid=True owner_match=matched")
+    assert lines[2].endswith("owner_match=no-unique-owner")
+    assert lines[3] == lines[1]
+    assert len(home.calls) == 18
+    home.remote._identity_logs_left = 0
+    assert (await home.send(None, "pause")).status == 403
+    assert [m for m in caplog.messages if m.startswith("Plex identity check:")] == lines
+
+
+@pytest.mark.parametrize("caller", [None, "invalid", "40", "30"])
+async def test_identity_cannot_be_claimed_by_request_fields(home: Any, caller: str | None) -> None:
+    """Even a valid child's account cannot relabel an adult section with a rating key."""
+    home.sources[3]._plex_server.fetchItem.return_value = _item(2)
+    with user_auth_context(home.users["adult"]):
+        response = await home.send(
+            caller,
+            headers={"X-Plex-Username": "adult", "X-Plex-Client-Identifier": "speaker"},
+            librarySectionID="3",
+            userID="10",
+        )
+        assert get_current_user() is home.users["adult"]
+    assert response.status == 403
+    assert not home.data.items
+    for source in home.sources:
+        source.get_track.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    "reason", ["lan", "disabled", "player", "uuid", "profile", "owner", "duplicate"]
+)
+async def test_unverifiable_or_ambiguous_bindings_fail_closed(home: Any, reason: str) -> None:
+    """Permissions, PMS authentication and unambiguous section ownership are all required."""
+    if reason == "lan":
+        home.http.anonymous = 200
+    elif reason == "disabled":
+        home.users["adult"].enabled = False
+    elif reason == "player":
+        home.users["adult"].player_filter = ["elsewhere"]
+    elif reason == "uuid":
+        home.sources[0]._myplex_account.uuid = "unexpected"
+    elif reason == "profile":
+        home.sources[0].get_setup_value = lambda _key: "999"
+    elif reason == "owner":
+        home.records["plex--christmas"].owner = "other"
+        set_music_source_access(home.ctrl.mass, home.records)
+    else:
+        home.sources[1]._plex_library.key = 1
+    assert (await home.send()).status == 403
+    assert not home.data.items
+
+
+async def test_server_key_and_section_must_match(home: Any) -> None:
+    """A server ID, path, or rating mismatch must not select another provider."""
+    assert (await home.send(machineIdentifier="away")).status == 403
+    assert not home.calls
+    assert (await home.send(key="https://untrusted.invalid/library/metadata/43")).status == 403
+    home.sources[0]._plex_server.fetchItem.return_value = _item(1, 42)
+    assert (await home.send()).status == 403
+    home.sources[0]._plex_server.fetchItem.return_value = _item(7)
+    assert (await home.send()).status == 403
+    assert not home.data.items
+
+
+async def test_shared_anonymous_play_stays_in_its_section(home: Any) -> None:
+    """The shared provider's server account cannot open its other private sections."""
+    home.records["plex--ordinary"].sharing = ProviderSharing.EVERYONE
+    set_music_source_access(home.ctrl.mass, home.records)
+    assert (await home.send(None)).status == 200
+    assert home.data.userid is None
+    home.sources[0]._plex_server.fetchItem.return_value = _item(2)
+    assert (await home.send(None)).status == 403
+    assert not home.calls
+
+
+@pytest.mark.parametrize("anonymous", [200, 404])
+async def test_shared_legacy_pms_never_elevates_the_caller(home: Any, anonymous: int) -> None:
+    """A PMS lacking reliable identity can serve only the configured public library."""
+    home.http.anonymous = anonymous
+    home.records["plex--ordinary"].sharing = ProviderSharing.EVERYONE
+    set_music_source_access(home.ctrl.mass, home.records)
+    assert (await home.send()).status == 200
+    assert home.data.userid is None
+    assert home.remote._binding.sources == (home.sources[0],)
+    home.sources[0]._plex_server.fetchItem.return_value = _item(2)
+    assert (await home.send()).status == 403
+    home.sources[1].get_track.assert_not_awaited()
+
+
+async def test_shared_reconnect_and_refresh_validate_section(home: Any) -> None:
+    """Only mirror exact public mappings, and allow a public queue to be refreshed."""
+    home.records["plex--ordinary"].sharing = ProviderSharing.EVERYONE
+    set_music_source_access(home.ctrl.mass, home.records)
+    assert (await home.send(None)).status == 200
+    await home.remote.stop()
+    server = home.sources[0]._plex_server
+    server.fetchItem.return_value = _item(2)
+    with patch.object(PlayQueue, "create", return_value=_queue(_item(1))) as create:
+        await home.remote._sync_initial_queue_to_plex()
+        create.assert_not_called()
+        server.fetchItem.return_value = _item(1)
+        await home.remote._sync_initial_queue_to_plex()
+        create.assert_called_once()
+    with patch.object(PlayQueue, "get", return_value=_queue(_item(1), _item(1, 44))):
+        assert (await home.send(None, "refreshPlayQueue", playQueueID="5")).status == 200
+    assert [item.userid for item in home.data.items] == [None, None]
+
+
+@pytest.mark.parametrize("kind", ["album", "playlist", "create", "queue"])
+async def test_container_and_deferred_append_use_each_section(home: Any, kind: str) -> None:
+    """A shuffled queue spanning ordinary and Christmas sections stays in Plex order."""
+    queue = _queue(_item(2), _item(1, 44), shuffled=True)
+    item = _item(1, 12, "album" if kind == "album" else "playlist")
+    home.sources[0]._plex_server.fetchItem.return_value = item
+    with (
+        patch.object(PlayQueue, "create", return_value=queue),
+        patch.object(PlayQueue, "get", return_value=queue),
+    ):
+        if kind == "create":
+            response = await home.send(command="createPlayQueue", uri=item.key, source="home")
+        elif kind == "queue":
+            response = await home.send(containerKey=QUEUE)
+        else:
+            response = await home.send(key=item.key, shuffle="1")
+        assert response.status == 200
+        await asyncio.gather(*home.pending)
+    assert [(i.userid, i.media_item.provider) for i in home.data.items] == [
+        ("adult", "plex--christmas"),
+        ("adult", "plex--ordinary"),
+    ]
+    assert home.remote.play_queue_item_ids == {0: 143, 1: 144}
+    assert home.remote._collect_synced_keys("q1") == [KEY, "/library/metadata/44"]
+    assert home.data.queue.shuffle_enabled
+    assert get_current_user() is None
+
+
+async def test_denial_never_retries_or_leaks_request(
+    home: Any, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Only a missing queue may use the independent single-track fallback."""
+    home.ctrl.play_media = AsyncMock(
+        side_effect=MediaNotFoundError("private", translation_key="media_not_available_for_user")
+    )
+    with patch.object(PlayQueue, "get", return_value=_queue(_item(2))):
+        assert (await home.send(containerKey=QUEUE)).status == 403
+    home.ctrl.play_media.assert_awaited_once()
+    assert home.remote.play_queue_id is None
+    with patch.object(PlayQueue, "get", side_effect=Unauthorized("sensitive-marker")):
+        assert (await home.send(containerKey=QUEUE)).status == 403
+    home.sources[0]._plex_server.fetchItem.assert_not_called()
+    assert "sensitive-marker" not in caplog.text
+    assert "sensitive-marker" not in (await home.send("sensitive-marker")).text
+    assert "sensitive-marker" not in caplog.text
+
+
+@pytest.mark.parametrize("profile", [None, "10"])
+async def test_only_verified_handoffs_may_claim_queues(home: Any, profile: str | None) -> None:
+    """A public library does not grant the right to take control of its owner's PMS queue."""
+    home.records["plex--ordinary"].sharing = ProviderSharing.EVERYONE
+    set_music_source_access(home.ctrl.mass, home.records)
+    with patch.object(PlayQueue, "get", return_value=_queue(_item(1))) as fetch:
+        assert (await home.send(profile, containerKey=QUEUE)).status == 200
+        assert fetch.call_args.kwargs["own"] is (profile is not None)
+        assert (await home.send(profile, "refreshPlayQueue", playQueueID="5")).status == 200
+        assert fetch.call_args.kwargs["own"] is False
+
+
+@pytest.mark.parametrize("total", [None, 1, 0])
+async def test_empty_window_requires_confirmed_empty_queue(home: Any, total: int | None) -> None:
+    """An omitted or inaccessible selection is not an empty play queue."""
+    queue = _queue(_item(1))
+    queue.items.clear()
+    queue.playQueueTotalCount = total
+    with patch.object(PlayQueue, "get", return_value=queue):
+        assert (await home.send(containerKey=QUEUE)).status == (200 if total == 0 else 403)
+    assert len(home.data.items) == int(total == 0)
+
+
+async def test_missing_queue_fallback_and_transport_failure(home: Any) -> None:
+    """A missing queue can fall back once, but a network failure is not an access error."""
+    home.sources[0]._plex_server.fetchItem.return_value = _item(2)
+    with patch.object(PlayQueue, "get", side_effect=NotFound("missing")):
+        assert (await home.send(containerKey=QUEUE)).status == 200
+    assert home.data.items[0].media_item.provider == "plex--christmas"
+    assert home.data.userid == "adult"
+    home.http.anonymous = 503
+    assert (await home.send()).status == 502
+    home.sources[0]._plex_server.fetchItem.assert_called_once_with(KEY)
+
+
+@pytest.mark.parametrize(("status", "expected"), [(403, 403), (429, 502), (503, 502)])
+async def test_plexapi_failure_is_distinguished_without_retry(
+    home: Any, status: int, expected: int, caplog: pytest.LogCaptureFixture
+) -> None:
+    """PlexAPI reports both access and availability failures as BadRequest."""
+    source = home.sources[0]
+    source.get_track.side_effect = BadRequest(f"({status}) sensitive-marker")
+    with patch.object(PlayQueue, "get", return_value=_queue(_item(1))):
+        response = await home.send(containerKey=QUEUE)
+    assert response.status == expected
+    assert "sensitive-marker" not in response.text
+    assert "sensitive-marker" not in caplog.text
+    source.get_track.assert_awaited_once()
+    source._plex_server.fetchItem.assert_not_called()
+    assert not home.data.items
+
+
+async def test_append_denial_cancels_other_lookups(home: Any) -> None:
+    """A refused continuation must not leave other track requests behind."""
+    started, cancelled = asyncio.Event(), asyncio.Event()
+
+    async def resolve(key: str) -> None:
+        if key.endswith("/44"):
+            await started.wait()
+            raise Unauthorized("refused")
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cancelled.set()
+
+    home.sources[0].get_track.side_effect = resolve
+    queue = _queue(_item(2), _item(1, 44), _item(1, 45))
+    with patch.object(PlayQueue, "get", return_value=queue):
+        assert (await home.send(containerKey=QUEUE)).status == 200
+        await asyncio.wait_for(asyncio.gather(*home.pending), 2)
+    assert cancelled.is_set()
+    assert len(home.data.items) == 1
+    assert home.remote.play_queue_item_ids == {0: 143}
+
+
+async def test_refresh_is_reauthenticated_and_paged(home: Any) -> None:
+    """A queue id alone grants no continuation or replacement rights."""
+    with patch.object(PlayQueue, "get", return_value=_queue(_item(2))):
+        assert (await home.send(containerKey=QUEUE)).status == 200
+    first = _queue(_item(2))
+    first.playQueueTotalCount = 2
+    with patch.object(PlayQueue, "get", side_effect=[first, _queue(_item(1, 44))]) as fetch:
+        for caller in (None, "20", "30"):
+            assert (await home.send(caller, "refreshPlayQueue", playQueueID="5")).status == 403
+        fetch.assert_not_called()
+        assert (await home.send("10", "refreshPlayQueue", playQueueID="5")).status == 200
+        assert fetch.call_count == 2
+        assert fetch.call_args_list[0].args[0] is fetch.call_args_list[1].args[0]
+    assert [i.userid for i in home.data.items] == ["adult", "adult"]
+    assert home.data.userid == "adult"
+
+
+async def test_create_preserves_selected_track_and_offset(home: Any) -> None:
+    """Ask PMS for the selected track, and reject a different returned selection."""
+    album, first, selected = _item(2, 12, "album"), _item(2), _item(2, 44)
+    home.sources[0]._plex_server.fetchItem.side_effect = [album, selected, album, selected]
+    home.remote._seek_to_offset_after_playback = AsyncMock()
+    params = {
+        "uri": f"server://home/com.plexapp.plugins.library{album.key}",
+        "key": selected.key,
+        "offset": "8000",
+    }
+    queue = _queue(first, selected)
+    with patch.object(PlayQueue, "create", return_value=queue) as create:
+        assert (await home.send(command="createPlayQueue", **params)).status == 403
+        assert not home.data.items
+        queue.playQueueSelectedItemID = selected.playQueueItemID
+        queue.playQueueSelectedItemOffset = 1
+        assert (await home.send(command="createPlayQueue", **params)).status == 200
+        await asyncio.gather(*home.pending)
+    assert create.call_args.kwargs["startItem"] is selected
+    home.remote._seek_to_offset_after_playback.assert_awaited_once_with("q1", 8000)
+    assert [item.media_item.item_id for item in home.data.items] == [selected.key, first.key]
+    assert home.remote.play_queue_item_ids == {0: 144, 1: 143}
+
+
+@pytest.mark.parametrize("change", ["selection", "version", "section"])
+async def test_created_queue_must_match_expanded_window(home: Any, change: str) -> None:
+    """Expanding a partial create response must not substitute a different selection."""
+    home.sources[0]._plex_server.fetchItem.return_value = _item(1, 12, "album")
+    created = _queue(_item(3 if change == "section" else 1))
+    created.playQueueTotalCount = 2
+    expanded = _queue(_item(1), _item(1, 44))
+    if change == "selection":
+        expanded.playQueueSelectedItemID = 144
+    if change == "version":
+        expanded.playQueueVersion += 1
+    with (
+        patch.object(PlayQueue, "create", return_value=created),
+        patch.object(PlayQueue, "get", return_value=expanded),
+    ):
+        assert (await home.send(key="/library/metadata/12")).status == 403
+    assert not home.data.items
+
+
+async def test_private_create_requires_server_identity(home: Any) -> None:
+    """A rating key alone cannot identify the requested PMS."""
+    assert (await home.send(command="createPlayQueue", uri=KEY)).status == 403
+    assert (await home.send(machineIdentifier="")).status == 403
+    home.sources[0]._plex_server.fetchItem.assert_not_called()
+
+
+@pytest.mark.parametrize("missing", [True, False])
+async def test_full_refresh_starts_at_selection_or_fails(home: Any, missing: bool) -> None:
+    """Do not replace the queue with a different edition when the selected track is gone."""
+    with patch.object(PlayQueue, "get", return_value=_queue(_item(1))):
+        assert (await home.send(containerKey=QUEUE)).status == 200
+    home.data.queue.current_index = None
+    queue = _queue(_item(1), _item(2, 44), _item(1, 45))
+    queue.playQueueSelectedItemID = 144
+    queue.playQueueSelectedItemOffset = 1
+    queue.playQueueVersion = 3
+    if missing:
+        home.sources[1].get_track.side_effect = MediaNotFoundError("missing")
+    with patch.object(PlayQueue, "get", return_value=queue):
+        response = await home.send(command="refreshPlayQueue", playQueueID="5")
+    assert response.status == (404 if missing else 200)
+    assert home.remote.play_queue_version == (2 if missing else 3)
+    ids = [143] if missing else [144, 145, 143]
+    assert home.remote.play_queue_item_ids == dict(enumerate(ids))
+    assert [i.media_item.item_id for i in home.data.items] == [
+        f"/library/metadata/{item_id - 100}" for item_id in ids
+    ]
+
+
+async def test_refresh_removes_empty_tail(home: Any) -> None:
+    """A successful refresh to just the playing track must not resurrect the old tail."""
+    with patch.object(PlayQueue, "get", return_value=_queue(_item(2), _item(1, 44))):
+        assert (await home.send(containerKey=QUEUE)).status == 200
+        await asyncio.gather(*home.pending)
+    first = home.data.items[0]
+    home.data.queue.current_index = 0
+    home.data.queue.current_item = first
+    with patch.object(PlayQueue, "get", return_value=_queue(_item(2))):
+        assert (await home.send(command="refreshPlayQueue", playQueueID="5")).status == 200
+    assert home.data.items == [first]
+    assert home.data.userid == "adult"
+    assert home.remote.play_queue_item_ids == {0: 143}
+
+
+async def test_inflight_append_cannot_cross_request_generations(home: Any) -> None:
+    """A slow append loses its rights on a second adult's successful REPLACE."""
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def slow(key: str) -> Any:
+        entered.set()
+        await release.wait()
+        assert get_current_user() is home.users["adult"]
+        return _track(key, "plex--ordinary", "plex--ordinary")
+
+    home.sources[0].get_track.side_effect = slow
+    with patch.object(PlayQueue, "get", return_value=_queue(_item(2), _item(1, 44))):
+        assert (await home.send(containerKey=QUEUE)).status == 200
+        await asyncio.wait_for(entered.wait(), 2)
+        try:
+            assert (await home.send("20")).status == 200
+        finally:
+            release.set()
+            await asyncio.gather(*home.pending)
+    assert home.data.userid == "other"
+    assert [i.media_item.provider for i in home.data.items] == ["plex--second"]
+    assert not home.remote.play_queue_item_ids
+    assert get_current_user() is None
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("invalid", 200),
+        ("anonymous", 302),
+        ("status", 307),
+        ("body", b"<User"),
+        ("body", b'<User id="10"/>'),
+        ("body", b'<MediaContainer><User id="10" uuid="uuid-10"/><User/></MediaContainer>'),
+    ],
+)
+async def test_ambiguous_pms_responses_are_denied(home: Any, field: str, value: Any) -> None:
+    """Accept neither LAN fallback, redirects nor malformed or ambiguous identities."""
+    setattr(home.http, field, value)
+    assert (await home.send()).status == 403
+    home.sources[0]._plex_server.fetchItem.assert_not_called()
+
+
+async def test_mixed_sections_rejected_before_start(home: Any) -> None:
+    """An inaccessible continuation must not start even the allowed first track."""
+    first = _queue(_item(1))
+    first.playQueueTotalCount = 2
+    with patch.object(PlayQueue, "get", side_effect=[first, _queue(_item(3, 44))]):
+        assert (await home.send(containerKey=QUEUE)).status == 403
+    assert not home.pending
+    assert not home.data.items
+    home.sources[0].get_track.assert_not_awaited()
+
+
+@pytest.mark.parametrize("reason", ["hidden", "absent", "metadata", "key", "foreign", "page"])
+async def test_queue_cannot_substitute_another_selection(home: Any, reason: str) -> None:
+    """Only an initial missing queue can fall back, never an inaccessible selection."""
+    queue = _queue(_item(1))
+    responses = [queue]
+    if reason == "hidden":
+        queue.playQueueSelectedItemID = None
+    elif reason == "absent":
+        queue.playQueueSelectedItemID = 999
+    elif reason == "metadata":
+        queue.playQueueSelectedMetadataItemID = 44
+    elif reason == "foreign":
+        queue.playQueueSourceURI = f"server://away/com.plexapp.plugins.library{KEY}"
+    elif reason == "page":
+        queue.playQueueTotalCount = 2
+        responses.append(NotFound("lost continuation"))
+    with patch.object(PlayQueue, "get", side_effect=responses):
+        key = "/library/metadata/44" if reason == "key" else KEY
+        assert (await home.send(key=key, containerKey=QUEUE)).status == 403
+    assert not home.data.items
+    home.sources[0]._plex_server.fetchItem.assert_not_called()
+
+
+async def test_legacy_playlist_key_matches_the_queue_origin(home: Any) -> None:
+    """Legacy clients can submit the original container alongside the queue ID."""
+    playlist = _item(1, 12, "playlist")
+    home.sources[0]._plex_server.fetchItem.return_value = playlist
+    with patch.object(PlayQueue, "get", return_value=_queue(_item(2))):
+        assert (await home.send(key=playlist.key, containerKey=QUEUE)).status == 200
+    assert home.data.items[0].media_item.provider == "plex--christmas"
+
+
+async def test_permission_revoked_during_append(home: Any) -> None:
+    """Recheck owner and permissions after resolving the last background track."""
+
+    async def revoke(key: str) -> Any:
+        home.users["adult"].enabled = False
+        return _track(key, "plex--ordinary", "plex--ordinary")
+
+    home.sources[0].get_track.side_effect = revoke
+    with patch.object(PlayQueue, "get", return_value=_queue(_item(2), _item(1, 44))):
+        assert (await home.send(containerKey=QUEUE)).status == 200
+        await asyncio.gather(*home.pending)
+    assert len(home.data.items) == 1
+    assert home.remote.play_queue_item_ids == {0: 143}
+    assert (await home.send(command="skipNext")).status == 403
+
+
+async def test_private_timeline_and_reporting_are_scoped(home: Any) -> None:
+    """Do not publish queue IDs to other listeners or unrelated Plex reporters."""
+    with patch.object(PlayQueue, "get", return_value=_queue(_item(2))):
+        assert (await home.send(containerKey=QUEUE)).status == 200
+    home.data.queue.current_index = 0
+    home.data.queue.current_item = home.data.items[0]
+    home.ctrl.mass.players.get_player.return_value.group_volume = 40
+    callbacks = [
+        source.playback_reporter.add_play_queue.call_args.args[1] for source in home.sources[:2]
+    ]
+    assert callbacks[0](KEY) is None
+    assert callbacks[1]("/library/metadata/44") is None
+    assert callbacks[1](KEY) == (
+        "speaker",
+        {"containerKey": "/playQueues/5", "playQueueItemID": "143"},
+    )
+    for suffix in ("", "?token=20", "?token=10"):
+        request = make_mocked_request("GET", f"/player/timeline/poll{suffix}")
+        result = await home.remote.handle_poll(request)
+        assert ("playQueueID=" in result.text) == (suffix == "?token=10")
+        assert (KEY in result.text) == (suffix == "?token=10")
+    assert KEY not in await home.remote._build_timeline_xml()
+    assert (await home.send("20")).status == 200
+    assert callbacks[1](KEY) is None
+    home.sources[1].playback_reporter.add_play_queue.return_value.assert_called_once()
+
+
+async def test_reconnect_does_not_inherit_the_last_listener(home: Any) -> None:
+    """Only a fresh verified selection can bind a restarted private listener."""
+    with patch.object(PlayQueue, "get", return_value=_queue(_item(1))):
+        assert (await home.send(containerKey=QUEUE)).status == 200
+    await home.remote.stop()
+    with patch.object(PlayQueue, "create") as create:
+        await home.remote._sync_initial_queue_to_plex()
+        create.assert_not_called()
+    assert home.remote.play_queue_id is None
+    assert (await home.send(None, "play")).status == 403
+    assert (await home.send("20", "play")).status == 403
+    assert (await home.send("20")).status == 200
+    assert home.data.userid == "other"
+
+
+async def test_overlapping_commands_restore_context(home: Any) -> None:
+    """Serialize competing REPLACE commands without losing either request's identity."""
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def slow(key: str) -> Any:
+        entered.set()
+        await release.wait()
+        assert get_current_user() is home.users["adult"]
+        return _track(key, "plex--ordinary", "plex--ordinary")
+
+    home.sources[0].get_track.side_effect = slow
+    first = asyncio.create_task(home.send())
+    await asyncio.wait_for(entered.wait(), 2)
+    second = asyncio.create_task(home.send("20"))
+    await asyncio.sleep(0)
+    release.set()
+    assert [r.status for r in await asyncio.gather(first, second)] == [200, 200]
+    assert home.data.userid == "other"
+    assert [i.userid for i in home.data.items] == ["other"]
+    assert get_current_user() is None
+
+
+async def test_ignored_replace_cannot_take_over_existing_queue(home: Any) -> None:
+    """MA can ignore a play command during an announcement without raising."""
+    assert (await home.send()).status == 200
+    previous = home.remote._binding
+    home.ctrl.play_media = AsyncMock()
+    with patch.object(PlayQueue, "get", return_value=_queue(_item(1))):
+        for caller in ("10", "20"):
+            assert (await home.send(caller, containerKey=QUEUE)).status == 403
+    assert home.remote._binding is previous
+    assert home.remote.play_queue_id is None
+    assert home.data.userid == "adult"
+
+
+async def test_control_rechecks_user_and_queue_generation(home: Any) -> None:
+    """An authenticated pause works only while the same queue is still bound."""
+    assert (await home.send()).status == 200
+    callers = []
+
+    async def pause(player_id: str) -> None:
+        assert player_id == "q1"
+        callers.append(get_current_user())
+
+    home.ctrl.mass.players.cmd_pause = pause
+    assert (await home.send(None, "pause")).status == 403
+    assert (await home.send("20", "pause")).status == 403
+    assert (await home.send(None, "pause", headers={"X-Plex-Token": "10"})).status == 200
+    with user_auth_context(home.users["adult"]):
+        await home.ctrl.play_media("q1", await home.sources[0].get_track(KEY), QueueOption.REPLACE)
+    assert (await home.send("10", "pause")).status == 403
+    assert callers == [home.users["adult"]]
+    assert get_current_user() is None
+    with patch.object(PlayQueue, "create") as create:
+        await home.remote._sync_ma_queue_to_plex()
+        create.assert_not_called()
+    assert home.remote._binding is None
+
+
+@pytest.mark.parametrize("change", ["none", "revoked", "replaced", "edition"])
+async def test_reverse_sync_is_bound_to_the_verified_account(home: Any, change: str) -> None:
+    """Use the second adult's client and discard a stale or mismatched PMS response."""
+    assert (await home.send("20")).status == 200
+    source = home.sources[2]
+    with user_auth_context(home.users["other"]):
+        await home.ctrl.play_media(
+            "q1", await source.get_track("/library/metadata/44"), QueueOption.ADD
+        )
+    source._plex_server.fetchItem.side_effect = lambda key: _item(1, int(key.rsplit("/", 1)[1]))
+    entered, release = asyncio.Event(), asyncio.Event()
+    loop = asyncio.get_running_loop()
+
+    def create(*_args: Any, **_kwargs: Any) -> Any:
+        loop.call_soon_threadsafe(entered.set)
+        asyncio.run_coroutine_threadsafe(release.wait(), loop).result(timeout=4)
+        return _queue(_item(1), _item(1, 45 if change == "edition" else 44))
+
+    with patch.object(PlayQueue, "create", side_effect=create) as post:
+        sync = asyncio.create_task(home.remote._sync_ma_queue_to_plex())
+        try:
+            await asyncio.wait_for(entered.wait(), 2)
+            if change == "revoked":
+                home.users["other"].enabled = False
+            elif change == "replaced":
+                with user_auth_context(home.users["adult"]):
+                    await home.ctrl.play_media(
+                        "q1", await home.sources[0].get_track(KEY), QueueOption.REPLACE
+                    )
+        finally:
+            release.set()
+            await sync
+        assert post.call_args.args[0]._server is source._plex_server
+    home.sources[0]._plex_server.fetchItem.assert_not_called()
+    if change == "none":
+        assert home.remote.play_queue_id == "5"
+        assert home.remote.play_queue_item_ids == {0: 143, 1: 144}
+    else:
+        assert home.remote.play_queue_id is None
+        assert not home.remote.play_queue_item_ids
+
+
+@pytest.mark.parametrize("offset", [1, 251])
+async def test_real_plexapi_queue_parsing_and_selected_section(home: Any, offset: int) -> None:
+    """Pass PMS XML through PlexAPI rather than substituting a PlayQueue object."""
+    root = Element(
+        "MediaContainer",
+        playQueueID="5",
+        playQueueVersion="2",
+        playQueueTotalCount="2",
+        playQueueSelectedItemID="144",
+        playQueueSelectedItemOffset=str(offset),
+        size="2",
+    )
+    for section, rating in ((1, 43), (2, 44)):
+        SubElement(
+            root,
+            "Track",
+            title=f"Track {rating}",
+            type="track",
+            librarySectionID=str(section),
+            ratingKey=str(rating),
+            key=f"/library/metadata/{rating}",
+            playQueueItemID=str(rating + 100),
+        )
+    if offset > 1:
+        root.set("playQueueTotalCount", "252")
+        continuation = Element("MediaContainer", root.attrib)
+        continuation.set("size", "0")
+        home.sources[0]._plex_server.query.side_effect = [root, continuation]
+    else:
+        home.sources[0]._plex_server.query.return_value = root
+    response = await home.send(key="/library/metadata/44", containerKey=QUEUE)
+    assert response.status == 200
+    await asyncio.gather(*home.pending)
+    assert home.sources[0]._plex_server.query.call_count == (2 if offset > 1 else 1)
+    assert [item.media_item.provider for item in home.data.items] == [
+        "plex--christmas",
+        "plex--ordinary",
+    ]
+    assert home.remote.play_queue_item_ids == {0: 144, 1: 143}

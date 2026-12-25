@@ -40,6 +40,7 @@ class _Timeline:
     headers: dict[str, str]
     play_queue_params: dict[str, str]
     delivered: bool = False
+    denied: bool = False
 
 
 class PlexPlaybackReporter:
@@ -61,14 +62,16 @@ class PlexPlaybackReporter:
         self.mass = provider.mass
         self.logger = provider.logger
         self._timelines: dict[str, _Timeline] = {}
-        self._play_queues: dict[str, Callable[[], dict[str, str]]] = {}
+        self._play_queues: dict[str, Callable[[str], tuple[str, dict[str, str]] | None]] = {}
         self._retry_timers: set[str] = set()
         # reports are sent one at a time, in the order the player made them
         self._lock = asyncio.Lock()
         self._stopped = False
 
     def add_play_queue(
-        self, player_id: str, play_queue_params: Callable[[], dict[str, str]]
+        self,
+        player_id: str,
+        play_queue_params: Callable[[str], tuple[str, dict[str, str]] | None],
     ) -> Callable[[], None]:
         """
         Report the tracks of a player within the Plex play queue its queue is mirrored to.
@@ -76,8 +79,8 @@ class PlexPlaybackReporter:
         Returns a callable that stops reporting the player within the play queue.
 
         :param player_id: The player whose queue is mirrored to a Plex play queue.
-        :param play_queue_params: Returns the timeline params that place the current track
-            of the player's queue in its Plex play queue.
+        :param play_queue_params: Resolve a reported Plex key to its advertised client ID
+            and timeline parameters, or None when the track isn't mirrored.
         """
         self._play_queues[player_id] = play_queue_params
 
@@ -108,7 +111,12 @@ class PlexPlaybackReporter:
         position_ms = report.seconds_played * 1000
         # the play queue can move on to the next track while this report waits for the lock
         get_params = self._play_queues.get(player_id)
-        current_play_queue_params = get_params() if get_params else {}
+        mirror = get_params(key) if get_params else None
+        client_id, current_play_queue_params = mirror or (
+            compute_client_id(self.provider.instance_id, player_id),
+            {},
+        )
+        headers = self._headers(player_id, client_id)
         async with self._lock:
             if self._stopped:
                 return
@@ -118,6 +126,8 @@ class PlexPlaybackReporter:
             if (
                 previous
                 and previous.delivered
+                and previous.headers == headers
+                and previous.play_queue_params == current_play_queue_params
                 and plex_state != PLEX_STATE_STOPPED
                 and previous.state == plex_state
                 and (plex_state == PLEX_STATE_PAUSED or previous.position_ms == position_ms)
@@ -127,6 +137,7 @@ class PlexPlaybackReporter:
             if plex_state == PLEX_STATE_STOPPED and previous:
                 # a stop ends the play within the play queue item it started in
                 play_queue_params = previous.play_queue_params
+                headers = previous.headers
             elif plex_state != PLEX_STATE_STOPPED:
                 play_queue_params = current_play_queue_params
             else:
@@ -136,7 +147,7 @@ class PlexPlaybackReporter:
                 state=plex_state,
                 position_ms=position_ms,
                 duration_ms=round(report.duration * 1000),
-                headers=self._headers(player_id),
+                headers=headers,
                 play_queue_params=play_queue_params,
             )
             if plex_state != PLEX_STATE_STOPPED:
@@ -144,7 +155,7 @@ class PlexPlaybackReporter:
             elif previous:
                 del self._timelines[player_id]
             timeline.delivered = await self._send(timeline)
-        if not timeline.delivered and plex_state == PLEX_STATE_STOPPED:
+        if not timeline.delivered and not timeline.denied and plex_state == PLEX_STATE_STOPPED:
             self._retry_stop(player_id, timeline, 1)
 
     def stop(self) -> None:
@@ -154,15 +165,16 @@ class PlexPlaybackReporter:
             self.mass.cancel_timer(task_id)
         self._retry_timers.clear()
 
-    def _headers(self, player_id: str) -> dict[str, str]:
+    def _headers(self, player_id: str, client_id: str) -> dict[str, str]:
         """
         Return the headers that present a player to the Plex server.
 
         :param player_id: The player to present.
+        :param client_id: The Plex identity used to start playback on this player.
         """
         player = self.mass.players.get_player(player_id)
         return player_client_headers(
-            compute_client_id(self.provider.instance_id, player_id),
+            client_id,
             player.name if player else "Music Assistant",
         )
 
@@ -186,7 +198,7 @@ class PlexPlaybackReporter:
                     # the player plays the track again, a stop now would end that new play
                     return
                 delivered = await self._send(timeline)
-            if not delivered and tries < STOP_RETRIES:
+            if not delivered and not timeline.denied and tries < STOP_RETRIES:
                 self._retry_stop(player_id, timeline, tries + 1)
 
         self._retry_timers.add(task_id)
@@ -213,9 +225,14 @@ class PlexPlaybackReporter:
                 params=params,
                 headers=timeline.headers,
             )
+        except plexapi.exceptions.BadRequest as err:
+            # PlexAPI also uses BadRequest for temporary server errors.
+            timeline.denied = not str(err).startswith("(5")
+            self.logger.debug("Plex rejected the playback report (%s)", type(err).__name__)
+            return False
         except (plexapi.exceptions.PlexApiException, requests.exceptions.RequestException) as err:
             self.logger.debug(
-                "Failed to report %s of %s to Plex: %s", timeline.state, timeline.key, err
+                "Failed to report %s to Plex (%s)", timeline.state, type(err).__name__
             )
             return False
         return True

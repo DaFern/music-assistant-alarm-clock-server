@@ -18,6 +18,8 @@ from music_assistant.providers.plex_connect.queue_commands import (
 class _QueueHandler(QueueCommandsMixin):
     """QueueCommandsMixin with the host-class attributes mocked."""
 
+    plex_server: Any
+
     def __init__(self) -> None:
         self.provider = Mock()
         self.provider._plex_server = Mock()
@@ -69,7 +71,7 @@ class _FakePlayQueue:
 
 async def _fetch(monkeypatch: pytest.MonkeyPatch, fake: _FakePlayQueue) -> Any:
     handler = _QueueHandler()
-    monkeypatch.setattr(queue_commands, "PlayQueue", fake)
+    monkeypatch.setattr(queue_commands, "WindowedPlayQueue", fake)
     return await handler._fetch_full_play_queue("123")
 
 
@@ -219,7 +221,7 @@ async def test_pagination_survives_unparsable_continuation_page(
                 raise IndexError("selected offset outside window")
             return initial
 
-    monkeypatch.setattr(queue_commands, "PlayQueue", _RaisingPlayQueue)
+    monkeypatch.setattr(queue_commands, "WindowedPlayQueue", _RaisingPlayQueue)
     handler = _QueueHandler()
 
     result = await handler._fetch_full_play_queue("123")
@@ -248,21 +250,36 @@ async def test_create_play_queue_starts_at_selected_item(monkeypatch: pytest.Mon
     """A created queue selecting a mid-queue item starts playback on that item."""
     playqueue = _make_playqueue(1, 150, selected_track=120, selected_offset=119, total_count=150)
     playqueue.playQueueID = 555
+    playqueue.playQueueVersion = 1
+    playqueue.playQueueShuffled = False
 
     class _FakeCreate:
         @staticmethod
         def create(*_args: Any, **_kwargs: Any) -> Any:
             return playqueue
 
-    monkeypatch.setattr(queue_commands, "PlayQueue", _FakeCreate)
+    monkeypatch.setattr(queue_commands, "WindowedPlayQueue", _FakeCreate)
 
     handler = _CreateQueueHandler()
     get_track = AsyncMock(return_value=SimpleNamespace(name="Track 120"))
-    monkeypatch.setattr(handler.provider, "get_track", get_track)
+    handler._binding = Mock(
+        fetch=AsyncMock(),
+        check_access=AsyncMock(),
+        validate_queue=Mock(),
+        track=lambda item: get_track(item.key),
+    )
+    monkeypatch.setattr(
+        handler.provider.mass.player_queues,
+        "items",
+        Mock(return_value=[Mock(queue_item_id="first")]),
+    )
     monkeypatch.setattr(handler.provider.mass.player_queues, "play_media", AsyncMock())
+    monkeypatch.setattr(
+        handler.provider.mass.players, "get_group_and_player_lock", Mock(return_value=AsyncMock())
+    )
     monkeypatch.setattr(handler.provider.mass, "create_task", Mock())
 
-    request = SimpleNamespace(query={"uri": "library://whatever"})
+    request = SimpleNamespace(query={"uri": "/library/metadata/120", "machineIdentifier": "home"})
     response = await handler.handle_create_play_queue(request)  # type: ignore[arg-type]
 
     assert response.status == 200

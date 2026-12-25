@@ -11,6 +11,7 @@ from plexapi.playqueue import PlayQueue
 from music_assistant.providers.plex_connect import queue_sync
 from music_assistant.providers.plex_connect.queue_commands import QueueCommandsMixin
 from music_assistant.providers.plex_connect.queue_sync import QueueSyncMixin
+from tests.common import set_music_source_access
 
 TRACK_COUNT = 23
 # the Plex server answers a play queue create with only the first ~20 items after the selection
@@ -20,17 +21,32 @@ CREATE_WINDOW = 21
 class _QueueHandler(QueueSyncMixin, QueueCommandsMixin):
     """The queue mixins with the host-class attributes mocked."""
 
+    plex_server: Any
+
     def __init__(self, current_index: int) -> None:
         provider = Mock()
         provider.instance_id = "plex--instance1"
+        set_music_source_access(provider.mass, {provider.instance_id: None})
+        provider.mass.get_provider.return_value = provider
+        provider._plex_library.key = 1
         provider.mass.player_queues.get = Mock(
-            return_value=SimpleNamespace(current_index=current_index)
+            return_value=SimpleNamespace(current_index=current_index, items=TRACK_COUNT)
         )
         provider.mass.player_queues.items = Mock(
-            return_value=[SimpleNamespace(media_item=n) for n in range(TRACK_COUNT)]
+            return_value=[
+                SimpleNamespace(media_item=n, queue_item_id=str(n), userid=None)
+                for n in range(TRACK_COUNT)
+            ]
+        )
+        provider.mass.player_queues.queue_data_or_none.return_value = SimpleNamespace(
+            userid=None, items=provider.mass.player_queues.items.return_value
         )
         self.provider = provider
-        self.plex_server = Mock(fetchItem=lambda key: key)
+        self.plex_server = Mock(
+            fetchItem=lambda key: SimpleNamespace(
+                key=key, ratingKey=int(key.rsplit("/", 1)[1]), type="track", librarySectionID=1
+            )
+        )
         self._ma_player_id = "player1"
         self.play_queue_id: str | None = None
         self.play_queue_version = 0
@@ -45,8 +61,11 @@ def _playqueue(keys: list[str], window_start: int, selected: int) -> SimpleNames
         playQueueTotalCount=len(keys),
         playQueueSelectedItemID=900000 + selected,
         playQueueSelectedItemOffset=selected,
+        playQueueSourceURI=None,
         items=[
-            SimpleNamespace(key=key, playQueueItemID=900000 + n)
+            SimpleNamespace(
+                key=key, playQueueItemID=900000 + n, ratingKey=n, type="track", librarySectionID=1
+            )
             for n, key in enumerate(keys)
             if n >= window_start
         ],
@@ -57,10 +76,10 @@ async def _create(handler: _QueueHandler, window_start: int, create_end: int) ->
     """Create the play queue against a fake server that windows its responses."""
     created: dict[str, Any] = {}
 
-    def fake_create(_server: Any, items: list[str], **kwargs: Any) -> Any:
-        created["keys"] = items
+    def fake_create(_server: Any, items: list[Any], **kwargs: Any) -> Any:
+        created["keys"] = [item.key for item in items]
         created["selected"] = items.index(kwargs["startItem"])
-        response = _playqueue(items, window_start, created["selected"])
+        response = _playqueue(created["keys"], window_start, created["selected"])
         response.items = response.items[: create_end - window_start]
         return response
 
@@ -69,7 +88,9 @@ async def _create(handler: _QueueHandler, window_start: int, create_end: int) ->
         return _playqueue(created["keys"], max(0, selected - window), selected)
 
     with (
-        patch.object(queue_sync, "plex_key_for_item", side_effect=lambda n, _id: f"/m/{n}"),
+        patch.object(
+            queue_sync, "plex_key_for_item", side_effect=lambda n, _id: f"/library/metadata/{n}"
+        ),
         patch.object(PlayQueue, "create", side_effect=fake_create),
         patch.object(PlayQueue, "get", side_effect=fake_get),
     ):

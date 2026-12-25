@@ -36,13 +36,8 @@ def _provider() -> Any:
 
 
 def _http_server() -> Any:
-    """Build an HTTP lifecycle shell without routes or network initialization."""
-    server = object.__new__(PlexRemoteControlServer)
-    server._lifecycle_lock = asyncio.Lock()
-    server._unsub_callbacks = []
-    server.runner = None
-    server.http_site = None
-    return server
+    """Initialize lifecycle and account state without opening a listener."""
+    return PlexRemoteControlServer(MagicMock(), client_id="offline")
 
 
 async def test_double_stop_uses_actual_aiohttp_cleanup_without_socket_bind() -> None:

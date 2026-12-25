@@ -16,12 +16,20 @@ from plexapi.playqueue import PlayQueue
 from music_assistant.providers.plex_connect import queue_sync
 from music_assistant.providers.plex_connect.queue_commands import QueueCommandsMixin
 from music_assistant.providers.plex_connect.queue_sync import QueueSyncMixin
+from tests.common import set_music_source_access
+
+
+def _track(key: str) -> Any:
+    return SimpleNamespace(
+        key=key, ratingKey=int(key.rsplit("/", 1)[1]), type="track", librarySectionID=1
+    )
 
 
 class _Handler(QueueSyncMixin, QueueCommandsMixin):
     """Queue handler without a running server or external services."""
 
     provider: Any
+    plex_server: Any
 
     def __init__(self, player_id: str = "player1") -> None:
         self._ma_player_id = player_id
@@ -33,11 +41,19 @@ class _Handler(QueueSyncMixin, QueueCommandsMixin):
         self.play_queue_version = 0
         self.play_queue_item_ids: dict[int, int] = {}
         self.provider = Mock(instance_id="plex--source")
+        set_music_source_access(self.provider.mass, {"plex--source": None})
+        self.provider.mass.get_provider.return_value = self.provider
+        self.provider._plex_library.key = 1
+        self.provider.mass.player_queues.queue_data_or_none.side_effect = lambda _: SimpleNamespace(
+            userid=None, items=self.provider.mass.player_queues.items.return_value
+        )
         self.provider.mass.player_queues.items.return_value = [
-            SimpleNamespace(media_item=key) for key in ["1", "2"]
+            SimpleNamespace(media_item=key, queue_item_id=key, userid=None) for key in ["1", "2"]
         ]
-        self.provider.mass.player_queues.get.return_value = SimpleNamespace(current_index=0)
-        self.plex_server = Mock(fetchItem=lambda key: key)
+        self.provider.mass.player_queues.get.return_value = SimpleNamespace(
+            current_index=0, items=2
+        )
+        self.plex_server = Mock(fetchItem=_track)
         self.timeline_count = 0
 
     async def _broadcast_timeline(self) -> None:
@@ -46,16 +62,17 @@ class _Handler(QueueSyncMixin, QueueCommandsMixin):
 
 
 def _queue(full: bool = True) -> Any:
+    items = [_track(f"/library/metadata/{i}") for i in range(1, 3 if full else 2)]
+    for i, item in enumerate(items):
+        item.playQueueItemID = 100 + i
     return SimpleNamespace(
         playQueueID=77,
         playQueueVersion=3,
         playQueueTotalCount=2,
         playQueueSelectedItemID=100,
         playQueueSelectedItemOffset=0,
-        items=[
-            SimpleNamespace(key="/library/metadata/1", playQueueItemID=100),
-            *([SimpleNamespace(key="/library/metadata/2", playQueueItemID=101)] if full else []),
-        ],
+        playQueueSourceURI=None,
+        items=items,
     )
 
 
@@ -67,7 +84,11 @@ def _previous_queue(handler: _Handler) -> None:
 
 @pytest.fixture(autouse=True)
 def _item_keys(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(queue_sync, "plex_key_for_item", lambda key, _source: key)
+    monkeypatch.setattr(
+        queue_sync,
+        "plex_key_for_item",
+        lambda key, _source: f"/library/metadata/{key}" if key else None,
+    )
 
 
 async def test_failed_expansion_is_not_committed_or_remembered() -> None:
@@ -86,6 +107,26 @@ async def test_failed_expansion_is_not_committed_or_remembered() -> None:
     assert handler._last_synced_ma_queue_length == -1
 
 
+@pytest.mark.parametrize("change", ["version", "selection"])
+async def test_expansion_cannot_bind_a_replaced_queue(change: str) -> None:
+    """An expanded queue must still describe the original create response."""
+    handler = _Handler()
+    expanded = _queue()
+    if change == "version":
+        expanded.playQueueVersion += 1
+    else:
+        expanded.playQueueSelectedItemID = 101
+        expanded.playQueueSelectedItemOffset = 1
+    with (
+        patch.object(PlayQueue, "create", return_value=_queue(full=False)),
+        patch.object(PlayQueue, "get", return_value=expanded) as fetch,
+    ):
+        await handler._sync_initial_queue_to_plex()
+    assert fetch.call_args.kwargs["own"] is False
+    assert handler.play_queue_id is None
+    assert handler.play_queue_item_ids == {}
+
+
 async def test_same_keys_retry_on_next_queue_event_after_failure() -> None:
     """A failed startup sync must not suppress the same MA queue's next update event."""
     handler = _Handler()
@@ -98,7 +139,7 @@ async def test_same_keys_retry_on_next_queue_event_after_failure() -> None:
             MassEvent(EventType.QUEUE_ITEMS_UPDATED, "player1")
         )
         assert create.call_count == 2
-    assert handler._last_synced_ma_queue_keys == ["1", "2"]
+    assert handler._last_synced_ma_queue_keys == ["/library/metadata/1", "/library/metadata/2"]
     assert handler.play_queue_id == "77"
     assert handler.play_queue_item_ids == {0: 100, 1: 101}
     assert handler.timeline_count == 1
@@ -120,7 +161,9 @@ async def test_failed_creation_does_not_advertise_previous_queue(failure: Except
 async def test_unresolved_track_does_not_create_partial_mirror() -> None:
     """Losing one Plex item must not be recorded as a successful complete sync."""
     handler = _Handler()
-    handler.plex_server.fetchItem = Mock(side_effect=["first-item", NotFound("restricted")])
+    handler.plex_server.fetchItem = Mock(
+        side_effect=[_track("/library/metadata/1"), NotFound("restricted")]
+    )
     with patch.object(PlayQueue, "create") as create:
         await handler._sync_initial_queue_to_plex()
     create.assert_not_called()
@@ -151,23 +194,25 @@ async def test_success_is_remembered_once_and_duplicate_events_do_not_recreate()
             MassEvent(EventType.QUEUE_ITEMS_UPDATED, "player1")
         )
         create.assert_called_once()
-    assert handler._last_synced_ma_queue_keys == ["1", "2"]
+    assert handler._last_synced_ma_queue_keys == ["/library/metadata/1", "/library/metadata/2"]
 
 
-async def test_queue_changed_during_sync_does_not_remember_new_keys() -> None:
-    """The remembered state is the requested snapshot, not a later MA queue."""
+async def test_queue_changed_during_sync_discards_stale_ids() -> None:
+    """A replacement invalidates both the previous and in-flight mappings."""
     handler = _Handler()
 
     def create_queue(*_args: Any, **_kwargs: Any) -> Any:
         handler.provider.mass.player_queues.items.return_value = [
-            SimpleNamespace(media_item="new-track")
+            SimpleNamespace(media_item="new-track", queue_item_id="new", userid=None)
         ]
         return _queue()
 
     with patch.object(PlayQueue, "create", side_effect=create_queue):
         await handler._sync_initial_queue_to_plex()
-    assert handler._last_synced_ma_queue_keys == ["1", "2"]
-    assert handler._collect_synced_keys("player1") == ["new-track"]
+    assert handler._last_synced_ma_queue_keys == []
+    assert handler.play_queue_id is None
+    assert handler.play_queue_item_ids == {}
+    assert handler._collect_synced_keys("player1") == ["/library/metadata/new-track"]
 
 
 async def test_empty_or_unrelated_events_do_not_sync() -> None:
@@ -191,12 +236,12 @@ async def test_mixed_sources_keep_ma_position_and_selected_plex_track() -> None:
     """A non-Plex item before the current track must not shift the Plex item mapping."""
     handler = _Handler()
     handler.provider.mass.player_queues.items.return_value.insert(
-        0, SimpleNamespace(media_item=None)
+        0, SimpleNamespace(media_item=None, queue_item_id="other", userid=None)
     )
     handler.provider.mass.player_queues.get.return_value.current_index = 2
     with patch.object(PlayQueue, "create", return_value=_queue()) as create:
         await handler._sync_initial_queue_to_plex()
-    assert create.call_args.kwargs["startItem"] == "2"
+    assert create.call_args.kwargs["startItem"].key == "/library/metadata/2"
     assert handler.play_queue_item_ids == {1: 100, 2: 101}
 
 

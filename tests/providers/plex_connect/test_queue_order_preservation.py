@@ -30,10 +30,14 @@ class _QueueHandler(QueueSyncMixin, QueueCommandsMixin):
     def __init__(self) -> None:
         self.play_media = AsyncMock()
         provider = Mock()
-        provider.get_track = AsyncMock(side_effect=_fake_track)
+        provider.mass.players.get_group_and_player_lock.return_value = AsyncMock()
+        self._binding = Mock(
+            track=AsyncMock(side_effect=lambda item: _fake_track(item.key)),
+            check_owner=AsyncMock(),
+        )
         provider.mass.player_queues.play_media = self.play_media
         self.queue = SimpleNamespace(
-            state=PlaybackState.PLAYING, current_index=0, index_in_buffer=0
+            state=PlaybackState.IDLE, current_index=None, index_in_buffer=None
         )
         provider.mass.player_queues.get = Mock(return_value=self.queue)
         self.provider = provider

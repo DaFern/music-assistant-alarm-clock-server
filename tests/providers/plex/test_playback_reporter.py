@@ -10,6 +10,7 @@ import pytest
 import requests
 from music_assistant_models.enums import MediaType, PlaybackState
 from music_assistant_models.playback_progress_report import MediaItemPlaybackProgressReport
+from plexapi.exceptions import BadRequest, Unauthorized
 
 from music_assistant.providers.plex import PlexProvider, playback_reporter
 from music_assistant.providers.plex.helpers import SUPPORTED_FEATURES, compute_client_id
@@ -133,7 +134,10 @@ async def test_play_queue_of_a_mirrored_player() -> None:
     play_queue_item_id = {"id": "901"}
     remove = reporter.add_play_queue(
         "player1",
-        lambda: {"containerKey": "/playQueues/77", "playQueueItemID": play_queue_item_id["id"]},
+        lambda _key: (
+            compute_client_id(INSTANCE_ID, "player1"),
+            {"containerKey": "/playQueues/77", "playQueueItemID": play_queue_item_id["id"]},
+        ),
     )
 
     await reporter.report(_report(170), TRACK_1, PlaybackState.PLAYING)
@@ -167,7 +171,9 @@ async def test_play_queue_item_is_the_one_current_when_reported() -> None:
     """A report waiting on an earlier send keeps the play queue item it was made for."""
     reporter = _reporter()
     play_queue_item_id = {"id": "901"}
-    reporter.add_play_queue("player1", lambda: {"playQueueItemID": play_queue_item_id["id"]})
+    reporter.add_play_queue(
+        "player1", lambda _key: ("speaker", {"playQueueItemID": play_queue_item_id["id"]})
+    )
     release = asyncio.Event()
     sent: list[tuple[str, str | None]] = []
 
@@ -188,6 +194,49 @@ async def test_play_queue_item_is_the_one_current_when_reported() -> None:
     await asyncio.gather(first, second)
 
     assert sent == [("playing", "901"), ("playing", "901")]
+
+
+async def test_secondary_section_reports_under_advertised_player_until_stop() -> None:
+    """A different source instance must not invent a new player for the same stream."""
+    reporter = _reporter()
+    remove = reporter.add_play_queue(
+        "player1",
+        lambda key: ("linked-speaker", {"playQueueItemID": "901"}) if key == TRACK_1 else None,
+    )
+    await reporter.report(_report(), TRACK_1, PlaybackState.PLAYING)
+    remove()
+    await reporter.report(_report(), TRACK_1, PlaybackState.IDLE)
+    await reporter.report(_report(), TRACK_2, PlaybackState.PLAYING)
+    assert [
+        (headers["X-Plex-Client-Identifier"], params.get("playQueueItemID"))
+        for params, headers in _sent(reporter)
+    ] == [
+        ("linked-speaker", "901"),
+        ("linked-speaker", "901"),
+        (compute_client_id(INSTANCE_ID, "player1"), None),
+    ]
+
+
+async def test_denied_stop_does_not_retry_or_log_credential() -> None:
+    """A refusal is terminal even for a pending retry."""
+    reporter = _reporter()
+    reporter.provider._plex_server.query.side_effect = Unauthorized("sensitive-marker")
+    await reporter.report(_report(), TRACK_1, PlaybackState.IDLE)
+    reporter.mass.call_later.assert_not_called()
+    assert "sensitive-marker" not in str(reporter.logger.debug.call_args)
+
+
+async def test_transient_stop_failure_retries_until_refused() -> None:
+    """Retry an upstream outage once, then stop when access is denied."""
+    reporter = _reporter()
+    reporter.provider._plex_server.query.side_effect = [
+        BadRequest("(503) temporarily unavailable"),
+        BadRequest("(403) forbidden"),
+    ]
+    await reporter.report(_report(), TRACK_1, PlaybackState.IDLE)
+    await _run_retry(reporter)
+    reporter.mass.call_later.assert_called_once()
+    assert not reporter._retry_timers
 
 
 async def test_stop_of_a_track_not_reported_before() -> None:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import re
 import secrets
 from dataclasses import dataclass
@@ -31,7 +32,7 @@ from .queue_client import PlayerQueueClient
 if TYPE_CHECKING:
     from xml.etree.ElementTree import Element
 
-    from aiohttp import web
+    from aiohttp import ClientResponse, web
     from music_assistant_models.auth import User
     from music_assistant_models.media_items import Track
 
@@ -82,6 +83,7 @@ class IdentityCheck:
     xml_shape: str = "none"
     has_id: bool | None = None
     has_uuid: bool | None = None
+    queue_probe: str = ""
     outcome: str = "unverified"
 
 
@@ -331,7 +333,7 @@ async def authorize(
 
     try:
         identity = await _verify_identity(
-            provider._baseurl, headers["X-Plex-Client-Identifier"], credentials[0], check
+            provider, headers["X-Plex-Client-Identifier"], credentials[0], check
         )
     except IdentityUnavailable:
         # A legacy PMS without /user can still serve its explicitly public
@@ -364,22 +366,28 @@ async def authorize(
     return binding, user
 
 
-def _account_sources(
-    provider: PlexProvider, identity: tuple[str, str]
-) -> tuple[str | None, tuple[PlexProvider, ...]]:
-    """Resolve a verified account again whenever its ownership may have changed."""
+def _server_sources(provider: PlexProvider) -> tuple[PlexProvider, ...]:
+    """Limit account comparisons to live music sources on this exact PMS."""
     mass = provider.mass
     access = music_sources_access(mass)
     machine = provider._plex_server.machineIdentifier
-    sources = tuple(
+    return tuple(
         source
         for candidate in mass.get_provider_instances("plex", provider_type=ProviderType.MUSIC)
         if (source := cast("PlexProvider", candidate))._plex_server.machineIdentifier == machine
         and source._baseurl.rstrip("/") == provider._baseurl.rstrip("/")
         and source._get_library_type() == LIBRARY_TYPE_MUSIC
         and source.instance_id in access
-        and _matches(source, identity)
+        and mass.get_provider(source.instance_id) is source
     )
+
+
+def _account_sources(
+    provider: PlexProvider, identity: tuple[str, str]
+) -> tuple[str | None, tuple[PlexProvider, ...]]:
+    """Resolve a verified account again whenever its ownership may have changed."""
+    access = music_sources_access(provider.mass)
+    sources = tuple(source for source in _server_sources(provider) if _matches(source, identity))
     owners = {
         record.owner
         for source in sources
@@ -405,10 +413,12 @@ def _matches(source: PlexProvider, identity: tuple[str, str]) -> bool:
 
 
 async def _verify_identity(
-    base_url: str, client_id: str, credential: str, check: IdentityCheck
+    provider: PlexProvider, client_id: str, credential: str, check: IdentityCheck
 ) -> tuple[str, str]:
-    """Ask only the configured PMS for the current user, isolated from provider credentials."""
-    url = f"{base_url.rstrip('/')}/user"
+    """Authenticate the caller independently against the configured PMS."""
+    base_url = provider._baseurl.rstrip("/")
+    machine = provider._plex_server.machineIdentifier
+    url = f"{base_url}/user"
     async with ClientSession(
         cookie_jar=DummyCookieJar(),
         timeout=ClientTimeout(total=4),
@@ -447,8 +457,158 @@ async def _verify_identity(
             except ElementTree.ParseError, DefusedXmlException, LookupError, ValueError:
                 check.xml_shape = "invalid"
                 raise PlaybackDenied from None
-    check.xml_shape = _identity_shape(root)
-    return _parse_identity(root, check)
+        check.xml_shape = _identity_shape(root)
+        if (
+            root.tag == "MediaContainer"
+            and not len(root)
+            and not (root.text or "").strip()
+            and root.attrib.keys() <= {"size", "totalSize", "offset", "identifier"}
+            and root.get("size", "0") == root.get("totalSize", "0") == "0"
+        ):
+            check.has_id = check.has_uuid = False
+            return await _match_queue_account(
+                session, provider, base_url, machine, client_id, credential, check
+            )
+        return _parse_identity(root, check)
+
+
+def _profile_snapshot(provider: PlexProvider) -> dict[int, tuple[tuple[str, str], str]]:
+    """Snapshot each source's authenticated profile and PMS-specific credential for this call."""
+    profiles = {}
+    for source in _server_sources(provider):
+        if not (account := source._myplex_account):
+            continue
+        identity = (str(account.id), account.uuid)
+        token = source._plex_server._token
+        if (
+            not identity[0].isascii()
+            or not identity[0].isdecimal()
+            or not _matches(source, identity)
+            or not isinstance(token, str)
+            or not token
+        ):
+            raise PlaybackDenied
+        profiles[id(source)] = (identity, token)
+    return profiles
+
+
+def _unique_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """Reject duplicate JSON keys instead of silently choosing the last identity."""
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise PlaybackDenied
+    return obj
+
+
+async def _probe_container(response: ClientResponse) -> dict[str, Any]:
+    """Read one small, unambiguous PMS metadata response."""
+    if response.status >= 500 or response.status == 429:
+        raise ConnectionError
+    if response.status != 200 or response.content_type != "application/json":
+        raise PlaybackDenied
+    body = bytearray()
+    async for chunk in response.content.iter_chunked(8192):
+        body.extend(chunk)
+        if len(body) > 8192:
+            raise PlaybackDenied
+    try:
+        data = json.loads(body, object_pairs_hook=_unique_fields)
+    except ValueError, RecursionError:
+        raise PlaybackDenied from None
+    if not isinstance(data, dict) or not isinstance(data.get("MediaContainer"), dict):
+        raise PlaybackDenied
+    return cast("dict[str, Any]", data["MediaContainer"])
+
+
+async def _match_queue_account(
+    session: ClientSession,
+    provider: PlexProvider,
+    base_url: str,
+    machine: str,
+    client_id: str,
+    credential: str,
+    check: IdentityCheck,
+) -> tuple[str, str]:
+    """Compare PMS's per-user, per-client queue for a caller and configured profiles."""
+    check.outcome = "queue-unverified"
+    profiles = _profile_snapshot(provider)
+    if (
+        not profiles
+        or not client_id
+        or provider._baseurl.rstrip("/") != base_url
+        or provider._plex_server.machineIdentifier != machine
+        or provider.mass.get_provider(provider.instance_id) is not provider
+    ):
+        raise PlaybackDenied
+    headers = {"Accept": "application/json"}
+    await _IDENTITY_LIMIT.acquire()
+    async with session.get(
+        f"{base_url}/identity", headers=headers, allow_redirects=False
+    ) as response:
+        check.queue_probe = f"server:{response.status}"
+        if (await _probe_container(response)).get("machineIdentifier") != machine:
+            raise PlaybackDenied
+
+    # POST returns the existing record or creates an empty one. Never add items,
+    # request files, or use a caller-supplied queue ID, client ID or PMS address.
+    url = f"{base_url}/downloadQueue"
+    for control in (headers, {**headers, "X-Plex-Token": secrets.token_urlsafe(32)}):
+        await _IDENTITY_LIMIT.acquire()
+        async with session.post(url, headers=control, allow_redirects=False) as response:
+            check.queue_probe = f"control:{response.status}"
+            if response.status >= 500 or response.status == 429:
+                raise ConnectionError
+            if response.status not in (401, 403):
+                raise PlaybackDenied
+
+    async def account_queue(token: str, stage: str) -> tuple[int, int]:
+        await _IDENTITY_LIMIT.acquire()
+        async with session.post(
+            url, headers={**headers, "X-Plex-Token": token}, allow_redirects=False
+        ) as response:
+            check.queue_probe = f"{stage}:{response.status}"
+            container = await _probe_container(response)
+        queues = container.get("DownloadQueue")
+        if (
+            type(container.get("size")) is not int
+            or container["size"] != 1
+            or not isinstance(queues, list)
+            or len(queues) != 1
+            or not isinstance(queue := queues[0], dict)
+            or queue.get("clientIdentifier") != client_id
+            or type(queue_id := queue.get("id")) is not int
+            or queue_id <= 0
+            or type(owner := queue.get("owner")) is not int
+            or owner <= 0
+        ):
+            raise PlaybackDenied
+        return queue_id, owner
+
+    caller = await account_queue(credential, "caller")
+    # The local PMS owner number is not a plex.tv account ID. Establish the
+    # association independently for every distinct configured server credential.
+    accounts: dict[tuple[str, str], tuple[int, int]] = {}
+    for identity, token in dict.fromkeys(profiles.values()):
+        record = await account_queue(token, "profile")
+        if accounts.setdefault(identity, record) != record:
+            raise PlaybackDenied
+    check.outcome = "queue-ambiguous"
+    if (
+        len({userid for userid, _ in accounts}) != len(accounts)
+        or len({uuid for _, uuid in accounts}) != len(accounts)
+        or len({key for key, _ in accounts.values()}) != len(accounts)
+        or len({owner for _, owner in accounts.values()}) != len(accounts)
+        or provider._baseurl.rstrip("/") != base_url
+        or provider._plex_server.machineIdentifier != machine
+        or _profile_snapshot(provider) != profiles
+    ):
+        raise PlaybackDenied
+    check.outcome = "queue-unmatched"
+    for identity, record in accounts.items():
+        if record == caller:
+            check.queue_probe = "matched"
+            return identity
+    raise PlaybackDenied
 
 
 def _identity_shape(node: Element, depth: int = 0) -> str:

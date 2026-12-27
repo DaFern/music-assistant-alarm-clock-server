@@ -12,6 +12,7 @@ from urllib.parse import urlencode
 from xml.etree.ElementTree import Element, SubElement
 
 import pytest
+from aiohttp import ClientSession, web
 from aiohttp.test_utils import make_mocked_request
 from music_assistant_models.auth import User, UserRole
 from music_assistant_models.config_entries import ProviderAccess
@@ -105,8 +106,67 @@ def _mock_identity(monkeypatch: pytest.MonkeyPatch) -> Any:
     return http, calls
 
 
+async def _queue_pms(home: Any, aiohttp_server: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Serve empty /user and distinct per-account records over real loopback HTTP."""
+    monkeypatch.setattr(access, "ClientSession", ClientSession)
+    http = home.http
+    http.body = b'<MediaContainer size="0"/>'
+    http.anonymous = http.invalid = 403
+    http.machine = "home"
+    http.posts = []
+    http.controls = [403, 403]
+    responses: dict[str, web.Response] = {}
+    http.responses = responses
+    http.on_request = lambda _token: None
+    http.records = {
+        token: {"id": 876500 + i, "owner": i, "clientIdentifier": "speaker"}
+        for i, profile in enumerate(("10", "20", "30", "40"), 1)
+        for token in (profile, f"private-{profile}")
+    }
+
+    async def user(request: web.Request) -> web.Response:
+        token = request.headers.get("X-Plex-Token")
+        if token not in http.records:
+            return web.Response(status=http.invalid if token else http.anonymous)
+        return web.Response(body=http.body, content_type="application/xml")
+
+    async def identity(request: web.Request) -> web.Response:
+        assert "X-Plex-Token" not in request.headers
+        return web.json_response({"MediaContainer": {"machineIdentifier": http.machine}})
+
+    async def queue(request: web.Request) -> web.Response:
+        assert request.headers["X-Plex-Client-Identifier"] == "speaker"
+        assert request.headers["X-Plex-Product"] == "Music Assistant"
+        assert not request.query
+        assert not await request.read()
+        assert not request.cookies
+        token = request.headers.get("X-Plex-Token")
+        if token not in http.records:
+            http.posts.append("invalid" if token else "anonymous")
+            return web.Response(status=http.controls[int(bool(token))])
+        http.posts.append(token)
+        http.on_request(token)
+        if token is not None and token in responses:
+            return responses[token]
+        return web.json_response(
+            {"MediaContainer": {"size": 1, "DownloadQueue": [http.records[token]]}}
+        )
+
+    app = web.Application()
+    app.router.add_get("/user", user)
+    app.router.add_get("/identity", identity)
+    app.router.add_post("/downloadQueue", queue)
+    server = await aiohttp_server(app)
+    for source in home.sources:
+        source._baseurl = str(server.make_url("")).rstrip("/")
+        source._plex_server._token = f"private-{source._myplex_account.id}"
+    home.sources[-1]._plex_server._token = "private-elsewhere"
+
+
 @pytest.fixture
-def home(monkeypatch: pytest.MonkeyPatch) -> Any:
+async def home(
+    monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest, aiohttp_server: Any
+) -> Any:
     """Two adults, a restricted child, and a matching rating key on a different server."""
     ctrl = _controller()
     mass = ctrl.mass
@@ -164,7 +224,7 @@ def home(monkeypatch: pytest.MonkeyPatch) -> Any:
         match = await remote.app.router.resolve(request)
         return await match.handler(request)
 
-    return SimpleNamespace(
+    result = SimpleNamespace(
         ctrl=ctrl,
         data=ctrl._queue_data["q1"],
         remote=remote,
@@ -176,6 +236,204 @@ def home(monkeypatch: pytest.MonkeyPatch) -> Any:
         calls=calls,
         http=http,
     )
+    if getattr(request, "param", None) == "queue":
+        await _queue_pms(result, aiohttp_server, monkeypatch)
+    return result
+
+
+@pytest.fixture
+async def queue_home(home: Any, aiohttp_server: Any, monkeypatch: pytest.MonkeyPatch) -> Any:
+    """Mirror the PMS response observed with a Plexamp handoff."""
+    await _queue_pms(home, aiohttp_server, monkeypatch)
+    return home
+
+
+async def test_queue_identity_selects_exact_account(
+    queue_home: Any, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Compare server records, not client fields, and keep the proof out of logs."""
+    caplog.set_level(logging.INFO, logger="music_assistant.providers.plex_connect.server")
+    home = queue_home
+    home.sources[0]._plex_server.fetchItem.return_value = _item(2)
+    response = await home.send(
+        headers={"X-Plex-Client-Identifier": "phone"},
+        address="private-host",
+        owner="3",
+        userID="30",
+        downloadQueueID="876503",
+    )
+    assert response.status == 200
+    assert home.http.posts == [
+        "anonymous",
+        "invalid",
+        "10",
+        "private-10",
+        "private-20",
+        "private-30",
+    ]
+    assert home.data.userid == "adult"
+    assert home.data.items[0].media_item.provider == "plex--christmas"
+    assert home.remote._binding.identity == ("10", "uuid-10")
+    assert "queue_probe=matched has_id=False has_uuid=False owner_match=matched" in caplog.text
+    assert not any(text in caplog.text for text in ("private-", "87650", "uuid-"))
+    assert (await home.send("20")).status == 200
+    assert home.data.userid == "other"
+    assert home.data.items[0].media_item.provider == "plex--second"
+
+
+@pytest.mark.parametrize(
+    ("token", "changes"),
+    [
+        ("private-20", {"owner": 1, "id": 876501}),
+        ("private-20", {"owner": 1}),
+        ("private-20", {"id": 876501}),
+        ("10", {"clientIdentifier": "phone"}),
+        ("10", {"owner": 2}),
+        ("10", {"id": 876502}),
+        ("10", {"owner": None}),
+        ("10", {"id": True}),
+    ],
+)
+async def test_queue_identity_requires_coherent_records(
+    queue_home: Any, token: str, changes: dict[str, Any]
+) -> None:
+    """Neither half of a PMS record, nor a collision across profiles, proves identity."""
+    queue_home.http.records[token].update(changes)
+    assert (await queue_home.send()).status == 403
+    assert not queue_home.data.items
+    queue_home.sources[0]._plex_server.fetchItem.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("caller", "body", "machine"),
+    [
+        (None, b"<MediaContainer/>", "home"),
+        ("invalid", b"<MediaContainer/>", "home"),
+        ("10", b"<MediaContainer/>", "away"),
+        ("10", b'<MediaContainer userID="10"/>', "home"),
+        ("10", b"<MediaContainer><Unknown/></MediaContainer>", "home"),
+        ("10", b'<MediaContainer size="1"/>', "home"),
+    ],
+)
+async def test_queue_probe_requires_authenticated_empty_container(
+    queue_home: Any, caller: str | None, body: bytes, machine: str
+) -> None:
+    """Only an empty, authenticated response on the configured server enables comparison."""
+    queue_home.http.body = body
+    queue_home.http.machine = machine
+    assert (await queue_home.send(caller)).status == 403
+    assert not queue_home.http.posts
+
+
+@pytest.mark.parametrize("control", [0, 1])
+async def test_queue_probe_requires_both_negative_controls(queue_home: Any, control: int) -> None:
+    """Refuse a server accepting anonymous or invalid credentials on the comparison route."""
+    queue_home.http.controls[control] = 200
+    assert (await queue_home.send()).status == 403
+    assert queue_home.http.posts == ["anonymous", "invalid"][: control + 1]
+
+
+@pytest.mark.parametrize(
+    "reason",
+    [
+        "unknown",
+        "profile",
+        "disabled",
+        "restricted",
+        "revoked",
+        "reloaded",
+        "conflict",
+        "split-profile",
+        "duplicate-uuid",
+        "foreign-url",
+    ],
+)
+async def test_queue_identity_cannot_grant_wrong_account(queue_home: Any, reason: str) -> None:
+    """Reject weak authentication, mismatched records, restricted users and stale probes."""
+    home = queue_home
+    http = home.http
+    caller = "10"
+    if reason == "unknown":
+        caller = "40"
+    elif reason == "profile":
+        home.sources[0].get_setup_value = lambda _key: "30"
+    elif reason == "disabled":
+        home.users["adult"].enabled = False
+    elif reason == "restricted":
+        caller = "30"
+        home.sources[3]._plex_server.fetchItem.return_value = _item(2)
+    elif reason == "revoked":
+        http.on_request = lambda _token: set_music_source_access(home.ctrl.mass, {})
+    elif reason == "reloaded":
+
+        def replace_source(token: str) -> None:
+            if token == "private-30":
+                home.sources[0] = SimpleNamespace(**vars(home.sources[0]))
+
+        http.on_request = replace_source
+    elif reason == "conflict":
+        home.records["plex--christmas"].owner = "other"
+        set_music_source_access(home.ctrl.mass, home.records)
+    elif reason == "split-profile":
+        home.sources[1]._plex_server = Mock(machineIdentifier="home", _token="private-40")
+    elif reason == "duplicate-uuid":
+        home.sources[2]._myplex_account.uuid = "uuid-10"
+    elif reason == "foreign-url":
+        home.sources[2]._baseurl = "https://other.invalid"
+        caller = "20"
+    assert (await home.send(caller, userID="10", owner="1")).status == 403
+    assert not home.data.items
+    assert home.remote._binding is None
+    if reason == "foreign-url":
+        assert "private-20" not in http.posts
+    for source in home.sources:
+        source.get_track.assert_not_awaited()
+
+
+async def test_queue_probe_needs_complete_comparison(queue_home: Any) -> None:
+    """A match on the first profile does not excuse a later inaccessible profile."""
+    http = queue_home.http
+    http.responses["private-20"] = web.Response(status=403)
+    assert (await queue_home.send()).status == 403
+    assert http.posts == ["anonymous", "invalid", "10", "private-10", "private-20"]
+    assert not queue_home.data.items
+
+
+@pytest.mark.parametrize(
+    ("status", "body", "expected"),
+    [
+        (403, b"", 403),
+        (302, b"", 403),
+        (429, b"", 502),
+        (500, b"", 502),
+        (200, b"{", 403),
+        (200, b" " * 8193, 403),
+        (200, b'{"MediaContainer":{"size":1,"DownloadQueue":[]}}', 403),
+        (200, b'{"MediaContainer":{"size":1,"DownloadQueue":[{},{}]}}', 403),
+        (
+            200,
+            b'{"MediaContainer":{"size":1,"DownloadQueue":[{"id":0,"id":876501,'
+            b'"owner":1,"clientIdentifier":"speaker"}]}}',
+            403,
+        ),
+    ],
+)
+async def test_queue_probe_failure_stops_before_profiles(
+    queue_home: Any, status: int, body: bytes, expected: int, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Never follow redirects, retry refusals or read a profile after a failed caller probe."""
+    home = queue_home
+    home.http.responses["10"] = web.Response(
+        status=status,
+        body=body,
+        content_type="application/json",
+        headers={"Location": "/private-url"},
+    )
+    assert (await home.send()).status == expected
+    assert home.http.posts == ["anonymous", "invalid", "10"]
+    assert not home.data.items
+    assert "private-" not in caplog.text
+    assert "876501" not in caplog.text
 
 
 async def test_anonymous_reproduction_and_owner_playback(home: Any) -> None:
@@ -416,6 +674,7 @@ async def test_shared_reconnect_and_refresh_validate_section(home: Any) -> None:
     assert [item.userid for item in home.data.items] == [None, None]
 
 
+@pytest.mark.parametrize("home", ["user", "queue"], indirect=True)
 @pytest.mark.parametrize("kind", ["album", "playlist", "create", "queue"])
 async def test_container_and_deferred_append_use_each_section(home: Any, kind: str) -> None:
     """A shuffled queue spanning ordinary and Christmas sections stays in Plex order."""
@@ -486,6 +745,7 @@ async def test_empty_window_requires_confirmed_empty_queue(home: Any, total: int
     assert len(home.data.items) == int(total == 0)
 
 
+@pytest.mark.parametrize("home", ["user", "queue"], indirect=True)
 async def test_missing_queue_fallback_and_transport_failure(home: Any) -> None:
     """A missing queue can fall back once, but a network failure is not an access error."""
     home.sources[0]._plex_server.fetchItem.return_value = _item(2)
@@ -539,6 +799,7 @@ async def test_append_denial_cancels_other_lookups(home: Any) -> None:
     assert home.remote.play_queue_item_ids == {0: 143}
 
 
+@pytest.mark.parametrize("home", ["user", "queue"], indirect=True)
 async def test_refresh_is_reauthenticated_and_paged(home: Any) -> None:
     """A queue id alone grants no continuation or replacement rights."""
     with patch.object(PlayQueue, "get", return_value=_queue(_item(2))):
@@ -755,6 +1016,7 @@ async def test_permission_revoked_during_append(home: Any) -> None:
     assert (await home.send(command="skipNext")).status == 403
 
 
+@pytest.mark.parametrize("home", ["user", "queue"], indirect=True)
 async def test_private_timeline_and_reporting_are_scoped(home: Any) -> None:
     """Do not publish queue IDs to other listeners or unrelated Plex reporters."""
     with patch.object(PlayQueue, "get", return_value=_queue(_item(2))):
@@ -782,6 +1044,7 @@ async def test_private_timeline_and_reporting_are_scoped(home: Any) -> None:
     home.sources[1].playback_reporter.add_play_queue.return_value.assert_called_once()
 
 
+@pytest.mark.parametrize("home", ["user", "queue"], indirect=True)
 async def test_reconnect_does_not_inherit_the_last_listener(home: Any) -> None:
     """Only a fresh verified selection can bind a restarted private listener."""
     with patch.object(PlayQueue, "get", return_value=_queue(_item(1))):
@@ -797,6 +1060,7 @@ async def test_reconnect_does_not_inherit_the_last_listener(home: Any) -> None:
     assert home.data.userid == "other"
 
 
+@pytest.mark.parametrize("home", ["user", "queue"], indirect=True)
 async def test_overlapping_commands_restore_context(home: Any) -> None:
     """Serialize competing REPLACE commands without losing either request's identity."""
     entered, release = asyncio.Event(), asyncio.Event()
@@ -832,6 +1096,7 @@ async def test_ignored_replace_cannot_take_over_existing_queue(home: Any) -> Non
     assert home.data.userid == "adult"
 
 
+@pytest.mark.parametrize("home", ["user", "queue"], indirect=True)
 async def test_control_rechecks_user_and_queue_generation(home: Any) -> None:
     """An authenticated pause works only while the same queue is still bound."""
     assert (await home.send()).status == 200

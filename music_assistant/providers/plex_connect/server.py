@@ -376,13 +376,14 @@ class PlexRemoteControlServer(QueueCommandsMixin, PlaybackMixin, QueueSyncMixin,
                 self._identity_logs_left -= 1
                 LOGGER.info(
                     "Plex identity check: command=%s credential_present=%s anonymous=%s "
-                    "invalid=%s caller=%s xml=%s has_id=%s has_uuid=%s owner_match=%s",
+                    "invalid=%s caller=%s xml=%s%s has_id=%s has_uuid=%s owner_match=%s",
                     command,
                     check.credential_present,
                     check.anonymous_status,
                     check.invalid_status,
                     check.caller_status,
                     check.xml_shape,
+                    f" queue_probe={check.queue_probe}" if check.queue_probe else "",
                     check.has_id,
                     check.has_uuid,
                     check.outcome,

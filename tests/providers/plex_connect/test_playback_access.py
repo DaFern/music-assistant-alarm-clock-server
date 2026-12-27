@@ -243,7 +243,7 @@ async def home(
 
 @pytest.fixture
 async def queue_home(home: Any, aiohttp_server: Any, monkeypatch: pytest.MonkeyPatch) -> Any:
-    """Mirror the PMS response observed with a Plexamp handoff."""
+    """Simulate a PMS that accepts the handoff but supplies no user fields."""
     await _queue_pms(home, aiohttp_server, monkeypatch)
     return home
 
@@ -305,6 +305,35 @@ async def test_queue_identity_requires_coherent_records(
 
 
 @pytest.mark.parametrize(
+    "body",
+    [
+        b'<MediaContainer size="0" friendlyName="private-server" version="private-version"/>',
+        b'<MediaContainer size="1"/>',
+        b'<MediaContainer totalSize="1" offset="0"/>',
+        b"<MediaContainer>private-text</MediaContainer>",
+        b'<MediaContainer owner="10" title="private-title">uuid-10</MediaContainer>',
+    ],
+)
+async def test_container_metadata_never_selects_the_account(
+    queue_home: Any, body: bytes, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Use only the independent PMS proof, even if the container suggests another user."""
+    caplog.set_level(logging.INFO, logger="music_assistant.providers.plex_connect.server")
+    home = queue_home
+    home.http.body = body
+    assert (await home.send("40")).status == 403
+    assert not home.data.items
+    assert home.remote._binding is None
+    assert "owner_match=queue-unmatched" in caplog.text
+    assert (await home.send("20")).status == 200
+    assert home.data.userid == "other"
+    assert home.data.items[0].media_item.provider == "plex--second"
+    assert "queue_probe=matched" in caplog.text
+    assert "private-" not in caplog.text
+    assert "uuid-10" not in caplog.text
+
+
+@pytest.mark.parametrize(
     ("caller", "body", "machine"),
     [
         (None, b"<MediaContainer/>", "home"),
@@ -312,13 +341,18 @@ async def test_queue_identity_requires_coherent_records(
         ("10", b"<MediaContainer/>", "away"),
         ("10", b'<MediaContainer userID="10"/>', "home"),
         ("10", b"<MediaContainer><Unknown/></MediaContainer>", "home"),
-        ("10", b'<MediaContainer size="1"/>', "home"),
+        ("10", b'<MediaContainer size="1" userUUID="" title="private"/>', "home"),
+        ("10", b'<MediaContainer size="1" accountID="10"/>', "home"),
+        ("10", b'<MediaContainer userId="10" userUUID="uuid-10"/>', "home"),
+        ("10", b'<MediaContainer id="10" uuid="uuid-10"/>', "home"),
+        ("10", b'<MediaContainer title="private"><User id="10"/></MediaContainer>', "home"),
+        ("10", b'<MediaContainer title="private">', "home"),
     ],
 )
-async def test_queue_probe_requires_authenticated_empty_container(
+async def test_queue_probe_requires_authenticated_container_without_identity(
     queue_home: Any, caller: str | None, body: bytes, machine: str
 ) -> None:
-    """Only an empty, authenticated response on the configured server enables comparison."""
+    """Never use the comparison to rescue malformed, partial or conflicting identities."""
     queue_home.http.body = body
     queue_home.http.machine = machine
     assert (await queue_home.send(caller)).status == 403

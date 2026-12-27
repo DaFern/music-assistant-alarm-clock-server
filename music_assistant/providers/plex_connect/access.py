@@ -458,12 +458,12 @@ async def _verify_identity(
                 check.xml_shape = "invalid"
                 raise PlaybackDenied from None
         check.xml_shape = _identity_shape(root)
+        # Container counts, text and other metadata neither prove nor rule out an
+        # account. Only use the independent proof when there is no identity to parse.
         if (
             root.tag == "MediaContainer"
             and not len(root)
-            and not (root.text or "").strip()
-            and root.attrib.keys() <= {"size", "totalSize", "offset", "identifier"}
-            and root.get("size", "0") == root.get("totalSize", "0") == "0"
+            and root.attrib.keys().isdisjoint(_IDENTITY_FIELDS)
         ):
             check.has_id = check.has_uuid = False
             return await _match_queue_account(

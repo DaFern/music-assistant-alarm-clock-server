@@ -29,6 +29,8 @@ from .parsing import plex_key_for_item
 from .queue_client import PlayerQueueClient
 
 if TYPE_CHECKING:
+    from xml.etree.ElementTree import Element
+
     from aiohttp import web
     from music_assistant_models.auth import User
     from music_assistant_models.media_items import Track
@@ -38,6 +40,22 @@ if TYPE_CHECKING:
 _IDENTITY_LIMIT = Throttler(10)
 _MEDIA_LIMIT = Throttler(25)
 _MEDIA_KEY = re.compile(r"/(?:library/metadata|playlists)/[0-9]+")
+_USER_TAGS = ("User", "user")
+_USER_FIELDS = (("userID", "userUUID"), ("userId", "userUuid"))
+_IDENTITY_FIELDS = (
+    "id",
+    "uuid",
+    "userID",
+    "userUUID",
+    "userId",
+    "userUuid",
+    "accountID",
+    "accountUUID",
+    "accountId",
+    "accountUuid",
+)
+_IDENTITY_TAGS = (*_USER_TAGS, "Account", "account", "Profile", "MyPlex")
+_SHAPE_TAGS = ("MediaContainer", "Directory", *_IDENTITY_TAGS, *_IDENTITY_FIELDS)
 
 
 async def wait_for_media_slot() -> None:
@@ -61,6 +79,7 @@ class IdentityCheck:
     anonymous_status: int | None = None
     invalid_status: int | None = None
     caller_status: int | None = None
+    xml_shape: str = "none"
     has_id: bool | None = None
     has_uuid: bool | None = None
     outcome: str = "unverified"
@@ -426,15 +445,57 @@ async def _verify_identity(
             try:
                 root = ElementTree.fromstring(await response.read())
             except ElementTree.ParseError, DefusedXmlException, LookupError, ValueError:
+                check.xml_shape = "invalid"
                 raise PlaybackDenied from None
-    if root.tag == "MediaContainer" and len(root) == 1:
-        root = root[0]
-    check.has_id = bool(root.get("id"))
-    check.has_uuid = bool(root.get("uuid"))
-    if (
-        root.tag not in ("User", "user")
-        or not root.get("id", "").isdecimal()
-        or not root.get("uuid")
+    check.xml_shape = _identity_shape(root)
+    return _parse_identity(root, check)
+
+
+def _identity_shape(node: Element, depth: int = 0) -> str:
+    """Describe a bounded XML outline using only known schema names, never arbitrary XML."""
+    tag = node.tag if node.tag in _SHAPE_TAGS else "other"
+    fields = [name for name in _IDENTITY_FIELDS if name in node.attrib]
+    if fields:
+        tag += f"[{','.join(fields)}]"
+    if not len(node):
+        return tag
+    if depth == 2:
+        return tag + "(...)"
+    children = [_identity_shape(child, depth + 1) for child in node[:3]]
+    if len(node) > 3:
+        children.append("...")
+    return f"{tag}({','.join(children)})"
+
+
+def _parse_identity(root: Element, check: IdentityCheck) -> tuple[str, str]:
+    """Require one coherent caller identity from the authenticated PMS /user response."""
+    node = root
+    if root.tag == "MediaContainer" and len(root) == 1 and root[0].tag in _USER_TAGS:
+        if any(field in root.attrib for field in _IDENTITY_FIELDS):
+            raise PlaybackDenied
+        node = root[0]
+
+    # Generic IDs only identify a user on a User record. Never search arbitrary
+    # descendants, use an account/owner ID, or join fields across records.
+    pairs: tuple[tuple[str, str], ...]
+    if node.tag in _USER_TAGS:
+        pairs = (("id", "uuid"), *_USER_FIELDS)
+    elif node.tag == "MediaContainer" and not len(node):
+        pairs = _USER_FIELDS
+    else:
+        raise PlaybackDenied
+    if any(
+        child.tag in (*_IDENTITY_TAGS, *_IDENTITY_FIELDS)
+        for child in node.iter()
+        if child is not node
     ):
         raise PlaybackDenied
-    return root.attrib["id"], root.attrib["uuid"]
+    fields = {name for name in _IDENTITY_FIELDS if name in node.attrib}
+    check.has_id = any(node.get(key) for key, _ in pairs)
+    check.has_uuid = any(node.get(key) for _, key in pairs)
+    for id_key, uuid_key in pairs:
+        if fields == {id_key, uuid_key}:
+            userid, uuid = node.attrib[id_key], node.attrib[uuid_key]
+            if userid.isdecimal() and uuid:
+                return userid, uuid
+    raise PlaybackDenied

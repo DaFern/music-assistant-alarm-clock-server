@@ -224,17 +224,73 @@ async def test_identity_diagnostics_exclude_request_and_response_values(
     assert (await home.send(None, "pause")).status == 403
     assert [m for m in caplog.messages if m.startswith("Plex identity check:")] == [
         "Plex identity check: command=playMedia credential_present=True anonymous=401 "
-        "invalid=401 caller=200 has_id=True has_uuid=False owner_match=unverified",
+        "invalid=401 caller=200 xml=User[id] has_id=True has_uuid=False owner_match=unverified",
         "Plex identity check: command=pause credential_present=True anonymous=401 "
-        "invalid=401 caller=401 has_id=None has_uuid=None owner_match=unverified",
+        "invalid=401 caller=401 xml=none has_id=None has_uuid=None owner_match=unverified",
         "Plex identity check: command=refreshPlayQueue credential_present=True anonymous=401 "
-        "invalid=401 caller=401 has_id=None has_uuid=None owner_match=unverified",
+        "invalid=401 caller=401 xml=none has_id=None has_uuid=None owner_match=unverified",
         "Plex identity check: command=pause credential_present=False anonymous=None "
-        "invalid=None caller=None has_id=None has_uuid=None owner_match=unverified",
+        "invalid=None caller=None xml=none has_id=None has_uuid=None owner_match=unverified",
     ]
     for marker in ("private-", "12345678", "xml-secret", "header-secret", "query-secret"):
         assert marker not in caplog.text
     assert len(home.calls) == 9
+
+
+@pytest.mark.parametrize(
+    ("body", "shape"),
+    [
+        (b"<User", "invalid"),
+        (b"<MediaContainer/>", "MediaContainer"),
+        (
+            b'<MediaContainer accountID="private-id" accountUUID="private-uuid">'
+            b'<private-tag private-attribute="private-data"><User id="10" uuid="uuid-10">'
+            b"<private-child/></User></private-tag><userId>private-text</userId>"
+            b"<Directory/><private-extra/></MediaContainer>",
+            "MediaContainer[accountID,accountUUID](other(User[id,uuid](...)),userId,Directory,...)",
+        ),
+        (
+            b'<User xmlns="https://private-host" id="10" uuid="uuid-10"/>',
+            "other[id,uuid]",
+        ),
+    ],
+)
+async def test_unknown_identity_xml_only_logs_safe_outline(
+    home: Any, caplog: pytest.LogCaptureFixture, body: bytes, shape: str
+) -> None:
+    """Unknown tags, attributes, namespace URIs and text cannot enter the diagnostic."""
+    caplog.set_level(logging.INFO, logger="music_assistant.providers.plex_connect.server")
+    home.http.body = body
+    assert (await home.send()).status == 403
+    [line] = [m for m in caplog.messages if m.startswith("Plex identity check:")]
+    assert f"xml={shape} " in line
+    assert "private-" not in caplog.text
+    assert "uuid-10" not in caplog.text
+    assert len(home.calls) == 3
+    home.sources[0]._plex_server.fetchItem.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        b'<MediaContainer><user id="10" uuid="uuid-10"/></MediaContainer>',
+        b'<MediaContainer userID="10" userUUID="uuid-10"/>',
+        b'<MediaContainer userId="10" userUuid="uuid-10"/>',
+        b'<User userID="10" userUUID="uuid-10"/>',
+    ],
+)
+async def test_pms_user_fields_require_exact_private_owner(home: Any, body: bytes) -> None:
+    """A verified PMS user pair selects the right library but grants no anonymous control."""
+    home.http.anonymous = home.http.invalid = 403
+    home.http.body = body
+    home.sources[0]._plex_server.fetchItem.return_value = _item(2)
+    assert (await home.send()).status == 200
+    assert home.data.userid == "adult"
+    assert home.data.items[0].media_item.provider == "plex--christmas"
+    binding = home.remote._binding
+    assert (await home.send(None, "stop")).status == 403
+    assert home.remote._binding is binding
+    assert len(home.calls) == 3
 
 
 async def test_identity_diagnostics_limit_logs_without_skipping_verification(
@@ -622,6 +678,15 @@ async def test_inflight_append_cannot_cross_request_generations(home: Any) -> No
         ("body", b"<User"),
         ("body", b'<User id="10"/>'),
         ("body", b'<MediaContainer><User id="10" uuid="uuid-10"/><User/></MediaContainer>'),
+        ("body", b'<MediaContainer id="10" uuid="uuid-10"/>'),
+        ("body", b'<MediaContainer userID="10" userUUID="uuid-20"/>'),
+        ("body", b'<MediaContainer userID="10" userUUID="uuid-10"><Directory/></MediaContainer>'),
+        ("body", b'<MediaContainer userID="20"><User id="10" uuid="uuid-10"/></MediaContainer>'),
+        ("body", b'<User id="10" uuid="uuid-10" userID="20" userUUID="uuid-20"/>'),
+        ("body", b'<User id="10" uuid="uuid-10"><User id="20" uuid="uuid-20"/></User>'),
+        ("body", b'<User userID="10" uuid="uuid-10"/>'),
+        ("body", b'<User userID="10" userUUID=""/>'),
+        ("body", b'<Account id="10" uuid="uuid-10"/>'),
     ],
 )
 async def test_ambiguous_pms_responses_are_denied(home: Any, field: str, value: Any) -> None:

@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, cast
 from urllib.parse import unquote
 
-from aiohttp import ClientError, ClientSession, ClientTimeout, DummyCookieJar
+from aiohttp import ClientSession, ClientTimeout, DummyCookieJar
 from defusedxml import ElementTree
 from defusedxml.common import DefusedXmlException
 from music_assistant_models.auth import Scope
@@ -87,9 +87,6 @@ class IdentityCheck:
     has_uuid: bool | None = None
     queue_probe: str = ""
     outcome: str = "unverified"
-    diagnose_queue_404: bool = False
-    queue_caller: int | None = None
-    queue_profile: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -561,57 +558,27 @@ async def _match_queue_account(
         await _IDENTITY_LIMIT.acquire()
         async with session.post(url, headers=headers, allow_redirects=False) as response:
             check.queue_probe = f"control:{response.status}"
+            if response.status >= 500 or response.status == 429:
+                raise ConnectionError
+            # /user already authenticated this credential and rejected both controls.
+            # Some PMS versions hide this route (404) from unauthenticated clients.
+            # These probes can veto an unsafe route, never establish an identity.
+            if response.status not in (401, 403, 404):
+                raise PlaybackDenied
             return response.status
 
-    invalid_headers = {**_QUEUE_HEADERS, "X-Plex-Token": secrets.token_urlsafe(32)}
-    anonymous = await control_status(_QUEUE_HEADERS)
-    invalid = None
-    if anonymous >= 500 or anonymous == 429:
-        raise ConnectionError
-    if anonymous in (401, 403):
-        invalid = await control_status(invalid_headers)
-        if invalid >= 500 or invalid == 429:
-            raise ConnectionError
-        if invalid in (401, 403):
+    async with asyncio.timeout(4):
+        anonymous = await control_status(_QUEUE_HEADERS)
+        invalid = await control_status(
+            {**_QUEUE_HEADERS, "X-Plex-Token": secrets.token_urlsafe(32)}
+        )
+        try:
             return await _compare_queue_accounts(
                 session, provider, base_url, machine, client_id, credential, profiles, check
             )
-
-    if not check.diagnose_queue_404 or 404 not in (anonymous, invalid):
-        raise PlaybackDenied
-
-    # A missing control is never proof. Sample the same comparison in isolation,
-    # discarding its identity even if every authenticated record agrees.
-    probe = IdentityCheck(outcome="incomplete")
-    try:
-        async with asyncio.timeout(4):
-            if invalid is None:
-                invalid = await control_status(invalid_headers)
-            if invalid >= 500 or invalid == 429:
-                probe.outcome = "unavailable"
-            elif invalid in (401, 403, 404):
-                await _compare_queue_accounts(
-                    session,
-                    provider,
-                    base_url,
-                    machine,
-                    client_id,
-                    credential,
-                    profiles,
-                    probe,
-                    diagnostic=True,
-                )
-                probe.outcome = "matched"
-    except PlaybackDenied:
-        pass
-    except ClientError, OSError:
-        probe.outcome = "unavailable"
-    check.queue_probe = (
-        f"control:404 queue_anonymous={anonymous} queue_invalid={invalid} "
-        f"queue_caller={probe.queue_caller} queue_profile={probe.queue_profile} "
-        f"comparison={probe.outcome.removeprefix('queue-')}"
-    )
-    raise PlaybackDenied
+        finally:
+            if 404 in (anonymous, invalid):
+                check.queue_probe += f" queue_anonymous={anonymous} queue_invalid={invalid}"
 
 
 async def _compare_queue_accounts(
@@ -623,15 +590,13 @@ async def _compare_queue_accounts(
     credential: str,
     profiles: dict[int, tuple[tuple[str, str], str]],
     check: IdentityCheck,
-    *,
-    diagnostic: bool = False,
 ) -> tuple[str, str]:
     """Require one consistent account across all distinct configured credentials."""
     url = f"{base_url}/downloadQueue"
 
     async def account_queue(token: str, stage: str) -> tuple[int, int]:
         await _IDENTITY_LIMIT.acquire()
-        if diagnostic and (
+        if (
             provider._baseurl.rstrip("/") != base_url
             or provider._plex_server.machineIdentifier != machine
             or provider.mass.get_provider(provider.instance_id) is not provider
@@ -642,10 +607,6 @@ async def _compare_queue_accounts(
             url, headers={**_QUEUE_HEADERS, "X-Plex-Token": token}, allow_redirects=False
         ) as response:
             check.queue_probe = f"{stage}:{response.status}"
-            if stage == "caller":
-                check.queue_caller = response.status
-            else:
-                check.queue_profile = response.status
             container = await _probe_container(response)
         queues = container.get("DownloadQueue")
         if (
@@ -663,17 +624,7 @@ async def _compare_queue_accounts(
             raise PlaybackDenied
         return queue_id, owner
 
-    try:
-        caller = await account_queue(credential, "caller")
-    except PlaybackDenied:
-        # Distinguish a missing route for the delegated caller from a missing
-        # route for a configured account. Never retry the caller's credential.
-        if diagnostic and check.queue_caller == 404:
-            for _, token in profiles.values():
-                if token != credential:
-                    await account_queue(token, "profile")
-                    break
-        raise
+    caller = await account_queue(credential, "caller")
     # The local PMS owner number is not a plex.tv account ID. Establish the
     # association independently for every distinct configured server credential.
     accounts: dict[tuple[str, str], tuple[int, int]] = {}

@@ -366,14 +366,7 @@ class PlexRemoteControlServer(QueueCommandsMixin, PlaybackMixin, QueueSyncMixin,
     ) -> tuple[PlaybackBinding, User | None]:
         """Sample identity checks using only route constants and redacted results."""
         sample = self._identity_logs_left > 0 and LOGGER.isEnabledFor(logging.INFO)
-        check = IdentityCheck(
-            diagnose_queue_404=(
-                sample
-                and command == "playMedia"
-                and time.monotonic()
-                >= self._identity_log_times.get((command, True, "queue-unverified"), 0)
-            )
-        )
+        check = IdentityCheck()
         try:
             return await authorize(self.provider, player_id, self.headers, request, check)
         finally:

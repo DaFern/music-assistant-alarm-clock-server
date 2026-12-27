@@ -241,8 +241,10 @@ async def home(
         calls=calls,
         http=http,
     )
-    if getattr(request, "param", None) == "queue":
+    if getattr(request, "param", None) in ("queue", "queue404"):
         await _queue_pms(result, aiohttp_server, monkeypatch)
+        if request.param == "queue404":
+            http.controls = [404, 404]
     return result
 
 
@@ -365,11 +367,11 @@ async def test_queue_probe_requires_authenticated_container_without_identity(
 
 
 @pytest.mark.parametrize("control", [0, 1])
-@pytest.mark.parametrize("status", [200, 302, 404])
-async def test_queue_probe_requires_both_negative_controls(
+@pytest.mark.parametrize("status", [200, 302, 400])
+async def test_queue_probe_rejects_unsafe_controls(
     queue_home: Any, control: int, status: int, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """Neither success nor a missing route proves rejection of an untrusted credential."""
+    """Stop if either queue control succeeds, redirects or fails unexpectedly."""
     caplog.set_level(logging.WARNING, logger="music_assistant.providers.plex_connect.server")
     queue_home.http.controls[control] = status
     assert (await queue_home.send()).status == 403
@@ -378,21 +380,33 @@ async def test_queue_probe_requires_both_negative_controls(
     assert queue_home.remote._binding is None
 
 
+@pytest.mark.parametrize("control", ["anonymous", "invalid"])
+@pytest.mark.parametrize("status", [200, 302, 404])
+async def test_queue_404_requires_independent_authentication(
+    queue_home: Any, control: str, status: int
+) -> None:
+    """No queue comparison can compensate for missing /user authentication."""
+    queue_home.http.controls = [404, 404]
+    setattr(queue_home.http, control, status)
+    assert (await queue_home.send()).status == 403
+    assert not queue_home.http.posts
+    assert not queue_home.data.items
+    assert queue_home.remote._binding is None
+
+
 @pytest.mark.parametrize("controls", [(404, 403), (403, 404), (404, 404)])
-@pytest.mark.parametrize(("caller", "comparison"), [("10", "matched"), ("40", "unmatched")])
-async def test_queue_404_diagnostic_cannot_authorize(
+@pytest.mark.parametrize("caller", ["10", "40"])
+async def test_queue_404_requires_positive_account_match(
     queue_home: Any,
     controls: tuple[int, int],
     caller: str,
-    comparison: str,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """Even a complete account match after a missing control is diagnostic only."""
+    """PMS hides the route from controls; only an exact authenticated match can play."""
     caplog.set_level(logging.INFO, logger="music_assistant.providers.plex_connect.server")
     home = queue_home
     home.http.controls = controls
     response = await home.send(caller, address="private-host", owner="private-value")
-    assert (response.status, response.text) == (403, "Playback denied")
     assert home.http.posts == [
         "anonymous",
         "invalid",
@@ -402,12 +416,18 @@ async def test_queue_404_diagnostic_cannot_authorize(
         "private-30",
     ]
     [line] = [m for m in caplog.messages if m.startswith("Plex identity check:")]
-    assert line.endswith(
-        f"queue_probe=control:404 queue_anonymous={controls[0]} queue_invalid={controls[1]} "
-        f"queue_caller=200 queue_profile=200 comparison={comparison} "
-        "has_id=False has_uuid=False owner_match=queue-unverified"
-    )
+    assert f"queue_anonymous={controls[0]} queue_invalid={controls[1]}" in line
+    assert "anonymous=403 invalid=403 caller=200" in line
     assert not any(text in caplog.text for text in ("private-", "speaker", "87650", "uuid-"))
+    if caller == "10":
+        assert response.status == 200
+        assert line.endswith("owner_match=matched")
+        assert home.remote._binding.identity == ("10", "uuid-10")
+        assert home.data.userid == "adult"
+        assert home.data.items[0].media_item.provider == "plex--ordinary"
+        return
+    assert (response.status, response.text) == (403, "Playback denied")
+    assert line.endswith("owner_match=queue-unmatched")
     assert home.remote._binding is None
     assert not home.data.items
     home.ctrl.mass.webserver.auth.get_user.assert_not_awaited()
@@ -417,45 +437,27 @@ async def test_queue_404_diagnostic_cannot_authorize(
 @pytest.mark.parametrize(
     ("stage", "status", "expected", "result"),
     [
-        (
-            "invalid",
-            200,
-            [],
-            "queue_invalid=200 queue_caller=None queue_profile=None comparison=incomplete",
-        ),
-        (
-            "invalid",
-            429,
-            [],
-            "queue_invalid=429 queue_caller=None queue_profile=None comparison=unavailable",
-        ),
-        (
-            "10",
-            404,
-            ["10", "private-10"],
-            "queue_caller=404 queue_profile=200 comparison=incomplete",
-        ),
-        ("10", 403, ["10"], "queue_caller=403 queue_profile=None comparison=incomplete"),
-        ("10", 302, ["10"], "queue_caller=302 queue_profile=None comparison=incomplete"),
-        ("10", 200, ["10"], "queue_caller=200 queue_profile=None comparison=incomplete"),
-        ("10", 503, ["10"], "queue_caller=503 queue_profile=None comparison=unavailable"),
-        (
-            "private-20",
-            403,
-            ["10", "private-10", "private-20"],
-            "queue_caller=200 queue_profile=403 comparison=incomplete",
-        ),
+        ("invalid", 200, [], 403),
+        ("invalid", 429, [], 502),
+        ("10", 404, ["10"], 403),
+        ("10", 403, ["10"], 403),
+        ("10", 302, ["10"], 403),
+        ("10", 200, ["10"], 403),
+        ("10", 503, ["10"], 502),
+        ("private-20", 403, ["10", "private-10", "private-20"], 403),
+        ("private-20", 404, ["10", "private-10", "private-20"], 403),
+        ("private-20", 429, ["10", "private-10", "private-20"], 502),
     ],
 )
-async def test_queue_404_diagnostic_stops_on_error(
+async def test_queue_404_stops_on_error(
     queue_home: Any,
     stage: str,
     status: int,
     expected: list[str],
-    result: str,
+    result: int,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """Observe the refusal without exposing its details or changing the original denial."""
+    """Stop at the first failure and distinguish temporary errors from denials."""
     caplog.set_level(logging.INFO, logger="music_assistant.providers.plex_connect.server")
     http = queue_home.http
     http.controls = [404, status if stage == "invalid" else 403]
@@ -465,72 +467,62 @@ async def test_queue_404_diagnostic_stops_on_error(
         content_type="application/json",
         headers={"Location": "/private-location"},
     )
-    assert (await queue_home.send()).status == 403
+    assert (await queue_home.send()).status == result
     assert http.posts == ["anonymous", "invalid", *expected]
-    assert result in caplog.text
+    assert queue_home.remote._binding is None
     assert "private-" not in caplog.text
     assert not queue_home.data.items
 
 
-async def test_queue_404_diagnostic_timeout(
-    queue_home: Any, caplog: pytest.LogCaptureFixture
-) -> None:
-    """The extra requests share a deadline and cannot turn denial into a retryable failure."""
-    caplog.set_level(logging.INFO, logger="music_assistant.providers.plex_connect.server")
+async def test_queue_404_timeout(queue_home: Any) -> None:
+    """A comparison timeout is temporary and cannot bind a user."""
     queue_home.http.controls = [403, 404]
     with patch.object(access, "asyncio", wraps=asyncio) as clock:
         clock.timeout.side_effect = lambda _seconds: asyncio.timeout(0)
-        assert (await queue_home.send()).status == 403
+        assert (await queue_home.send()).status == 502
         clock.timeout.assert_called_once_with(4)
-    assert "comparison=unavailable" in caplog.text
     assert not any(token.startswith("private-") for token in queue_home.http.posts)
     assert queue_home.remote._binding is None
 
 
-async def test_queue_404_diagnostic_rejects_collisions(
+async def test_queue_404_rejects_collisions(
     queue_home: Any, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """Never report a match from a partial comparison or a colliding profile."""
+    """A later colliding profile invalidates an apparent match."""
     caplog.set_level(logging.INFO, logger="music_assistant.providers.plex_connect.server")
     queue_home.http.controls = [404, 403]
     queue_home.http.records["private-30"]["owner"] = 1
     assert (await queue_home.send()).status == 403
-    assert "comparison=ambiguous" in caplog.text
+    assert "owner_match=queue-ambiguous" in caplog.text
     assert queue_home.remote._binding is None
 
 
-async def test_queue_404_diagnostic_sample_budget(
+async def test_queue_404_authentication_independent_of_logging(
     queue_home: Any, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """Do no extra work for controls, suppressed log lines or repeated attempts."""
+    """Always compare fresh records, even with suppressed or exhausted diagnostics."""
     home = queue_home
     home.http.controls = [404, 404]
     caplog.set_level(logging.WARNING, logger="music_assistant.providers.plex_connect.server")
-    assert (await home.send()).status == 403
-    assert home.http.posts == ["anonymous"]
-    home.http.posts.clear()
+    assert (await home.send()).status == 200
+    assert home.http.posts.count("10") == 1
     caplog.set_level(logging.INFO, logger="music_assistant.providers.plex_connect.server")
     with patch("music_assistant.providers.plex_connect.server.time") as clock:
         clock.monotonic.return_value = 100
-        assert (await home.send(command="pause")).status == 403
-        assert home.http.posts == ["anonymous"]
-        assert (await home.send()).status == 403
-        assert home.http.posts.count("10") == 1
-        home.http.posts.clear()
-        assert (await home.send()).status == 403
-        assert home.http.posts == ["anonymous"]
+        assert (await home.send()).status == 200
+        assert (await home.send()).status == 200
         clock.monotonic.return_value = 130
-        assert (await home.send()).status == 403
-        assert home.http.posts.count("10") == 1
+        assert (await home.send()).status == 200
         home.remote._identity_logs_left = 0
         clock.monotonic.return_value = 160
-        home.http.posts.clear()
+        assert (await home.send()).status == 200
+        home.http.records["10"]["owner"] = 99
         assert (await home.send()).status == 403
-        assert home.http.posts == ["anonymous"]
-    assert caplog.text.count("comparison=matched") == 2
+    assert home.http.posts.count("10") == home.http.posts.count("private-30") == 6
+    assert caplog.text.count("owner_match=matched") == 2
 
 
-async def test_queue_404_diagnostic_preserves_binding(
+async def test_queue_404_preserves_binding(
     queue_home: Any, caplog: pytest.LogCaptureFixture
 ) -> None:
     """A second user's failed handoff cannot take over a playing queue or use a stale profile."""
@@ -551,7 +543,7 @@ async def test_queue_404_diagnostic_preserves_binding(
     assert home.remote._binding is binding
     assert home.data.items == items
     assert home.data.userid == "adult"
-    assert "comparison=incomplete" in caplog.text
+    assert "owner_match=queue-unverified" in caplog.text
 
 
 @pytest.mark.parametrize(
@@ -895,7 +887,7 @@ async def test_shared_reconnect_and_refresh_validate_section(home: Any) -> None:
     assert [item.userid for item in home.data.items] == [None, None]
 
 
-@pytest.mark.parametrize("home", ["user", "queue"], indirect=True)
+@pytest.mark.parametrize("home", ["user", "queue", "queue404"], indirect=True)
 @pytest.mark.parametrize("kind", ["album", "playlist", "create", "queue"])
 async def test_container_and_deferred_append_use_each_section(home: Any, kind: str) -> None:
     """A shuffled queue spanning ordinary and Christmas sections stays in Plex order."""
@@ -966,7 +958,7 @@ async def test_empty_window_requires_confirmed_empty_queue(home: Any, total: int
     assert len(home.data.items) == int(total == 0)
 
 
-@pytest.mark.parametrize("home", ["user", "queue"], indirect=True)
+@pytest.mark.parametrize("home", ["user", "queue", "queue404"], indirect=True)
 async def test_missing_queue_fallback_and_transport_failure(home: Any) -> None:
     """A missing queue can fall back once, but a network failure is not an access error."""
     home.sources[0]._plex_server.fetchItem.return_value = _item(2)
@@ -1020,7 +1012,7 @@ async def test_append_denial_cancels_other_lookups(home: Any) -> None:
     assert home.remote.play_queue_item_ids == {0: 143}
 
 
-@pytest.mark.parametrize("home", ["user", "queue"], indirect=True)
+@pytest.mark.parametrize("home", ["user", "queue", "queue404"], indirect=True)
 async def test_refresh_is_reauthenticated_and_paged(home: Any) -> None:
     """A queue id alone grants no continuation or replacement rights."""
     with patch.object(PlayQueue, "get", return_value=_queue(_item(2))):
@@ -1237,7 +1229,7 @@ async def test_permission_revoked_during_append(home: Any) -> None:
     assert (await home.send(command="skipNext")).status == 403
 
 
-@pytest.mark.parametrize("home", ["user", "queue"], indirect=True)
+@pytest.mark.parametrize("home", ["user", "queue", "queue404"], indirect=True)
 async def test_private_timeline_and_reporting_are_scoped(home: Any) -> None:
     """Do not publish queue IDs to other listeners or unrelated Plex reporters."""
     with patch.object(PlayQueue, "get", return_value=_queue(_item(2))):
@@ -1265,7 +1257,7 @@ async def test_private_timeline_and_reporting_are_scoped(home: Any) -> None:
     home.sources[1].playback_reporter.add_play_queue.return_value.assert_called_once()
 
 
-@pytest.mark.parametrize("home", ["user", "queue"], indirect=True)
+@pytest.mark.parametrize("home", ["user", "queue", "queue404"], indirect=True)
 async def test_reconnect_does_not_inherit_the_last_listener(home: Any) -> None:
     """Only a fresh verified selection can bind a restarted private listener."""
     with patch.object(PlayQueue, "get", return_value=_queue(_item(1))):
@@ -1281,7 +1273,7 @@ async def test_reconnect_does_not_inherit_the_last_listener(home: Any) -> None:
     assert home.data.userid == "other"
 
 
-@pytest.mark.parametrize("home", ["user", "queue"], indirect=True)
+@pytest.mark.parametrize("home", ["user", "queue", "queue404"], indirect=True)
 async def test_overlapping_commands_restore_context(home: Any) -> None:
     """Serialize competing REPLACE commands without losing either request's identity."""
     entered, release = asyncio.Event(), asyncio.Event()
@@ -1317,7 +1309,7 @@ async def test_ignored_replace_cannot_take_over_existing_queue(home: Any) -> Non
     assert home.data.userid == "adult"
 
 
-@pytest.mark.parametrize("home", ["user", "queue"], indirect=True)
+@pytest.mark.parametrize("home", ["user", "queue", "queue404"], indirect=True)
 async def test_control_rechecks_user_and_queue_generation(home: Any) -> None:
     """An authenticated pause works only while the same queue is still bound."""
     assert (await home.send()).status == 200

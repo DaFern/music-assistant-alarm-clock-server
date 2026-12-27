@@ -540,10 +540,9 @@ async def _match_queue_account(
         or provider.mass.get_provider(provider.instance_id) is not provider
     ):
         raise PlaybackDenied
-    headers = {"Accept": "application/json"}
     await _IDENTITY_LIMIT.acquire()
     async with session.get(
-        f"{base_url}/identity", headers=headers, allow_redirects=False
+        f"{base_url}/identity", headers={"Accept": "application/json"}, allow_redirects=False
     ) as response:
         check.queue_probe = f"server:{response.status}"
         if (await _probe_container(response)).get("machineIdentifier") != machine:
@@ -552,6 +551,8 @@ async def _match_queue_account(
     # POST returns the existing record or creates an empty one. Never add items,
     # request files, or use a caller-supplied queue ID, client ID or PMS address.
     url = f"{base_url}/downloadQueue"
+    # PMS defaults to API 0.0, which predates the download queue endpoints.
+    headers = {"Accept": "application/json", "X-Plex-Pms-Api-Version": "1.0.0"}
     for control in (headers, {**headers, "X-Plex-Token": secrets.token_urlsafe(32)}):
         await _IDENTITY_LIMIT.acquire()
         async with session.post(url, headers=control, allow_redirects=False) as response:

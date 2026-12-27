@@ -125,6 +125,7 @@ async def _queue_pms(home: Any, aiohttp_server: Any, monkeypatch: pytest.MonkeyP
     }
 
     async def user(request: web.Request) -> web.Response:
+        assert "X-Plex-Pms-Api-Version" not in request.headers
         token = request.headers.get("X-Plex-Token")
         if token not in http.records:
             return web.Response(status=http.invalid if token else http.anonymous)
@@ -132,9 +133,13 @@ async def _queue_pms(home: Any, aiohttp_server: Any, monkeypatch: pytest.MonkeyP
 
     async def identity(request: web.Request) -> web.Response:
         assert "X-Plex-Token" not in request.headers
+        assert "X-Plex-Pms-Api-Version" not in request.headers
         return web.json_response({"MediaContainer": {"machineIdentifier": http.machine}})
 
     async def queue(request: web.Request) -> web.Response:
+        # Model a PMS that does not expose this endpoint on the default legacy API.
+        if request.headers.getall("X-Plex-Pms-Api-Version", []) != ["1.0.0"]:
+            return web.Response(status=404)
         assert request.headers["X-Plex-Client-Identifier"] == "speaker"
         assert request.headers["X-Plex-Product"] == "Music Assistant"
         assert not request.query
@@ -256,7 +261,7 @@ async def test_queue_identity_selects_exact_account(
     home = queue_home
     home.sources[0]._plex_server.fetchItem.return_value = _item(2)
     response = await home.send(
-        headers={"X-Plex-Client-Identifier": "phone"},
+        headers={"X-Plex-Client-Identifier": "phone", "X-Plex-Pms-Api-Version": "0.0"},
         address="private-host",
         owner="3",
         userID="30",
@@ -360,11 +365,16 @@ async def test_queue_probe_requires_authenticated_container_without_identity(
 
 
 @pytest.mark.parametrize("control", [0, 1])
-async def test_queue_probe_requires_both_negative_controls(queue_home: Any, control: int) -> None:
-    """Refuse a server accepting anonymous or invalid credentials on the comparison route."""
-    queue_home.http.controls[control] = 200
+@pytest.mark.parametrize("status", [200, 404])
+async def test_queue_probe_requires_both_negative_controls(
+    queue_home: Any, control: int, status: int
+) -> None:
+    """Neither success nor a missing route proves rejection of an untrusted credential."""
+    queue_home.http.controls[control] = status
     assert (await queue_home.send()).status == 403
     assert queue_home.http.posts == ["anonymous", "invalid"][: control + 1]
+    assert not queue_home.data.items
+    assert queue_home.remote._binding is None
 
 
 @pytest.mark.parametrize(

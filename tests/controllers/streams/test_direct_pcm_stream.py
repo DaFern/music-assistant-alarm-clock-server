@@ -295,7 +295,7 @@ async def test_direct_pcm_stream_plays_only_for_the_queue_current_load(
     """A stream left over from a superseded load ends without audio and serves nothing."""
     controller = _pcm_stream_controller()
     cast("Any", controller.mass.player_queues.queue_data_or_none).return_value = SimpleNamespace(
-        session_id="session-2"
+        queue=controller.mass.player_queues.get(QUEUE_ID), session_id="session-2"
     )
     media = _media()
     media.queue_session_id = requested_session
@@ -312,7 +312,9 @@ async def test_direct_pcm_stream_plays_only_for_the_queue_current_load(
 async def test_direct_pcm_stream_ends_once_its_session_is_replaced() -> None:
     """A stream stops at the first chunk after the queue moved on to another session."""
     controller = _pcm_stream_controller()
-    queue_data = SimpleNamespace(session_id="session-1")
+    queue_data = SimpleNamespace(
+        queue=controller.mass.player_queues.get(QUEUE_ID), session_id="session-1"
+    )
     cast("Any", controller.mass.player_queues.queue_data_or_none).return_value = queue_data
     media = _media()
     media.queue_session_id = "session-1"

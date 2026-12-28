@@ -882,7 +882,7 @@ def single_item_handler_stopping_early(
     mass = MagicMock()
     mass.player_queues.get.return_value = queue
     mass.player_queues.queue_data.return_value = SimpleNamespace(
-        session_id="session-1", last_served_item_id=None
+        queue=queue, session_id="session-1", last_served_item_id=None
     )
     mass.player_queues.get_item.return_value = queue_item
     mass.config.get_raw_core_config_value.return_value = 8

@@ -176,6 +176,7 @@ from music_assistant.helpers.audio import (
 )
 from music_assistant.helpers.compare import compare_item_ids
 from music_assistant.helpers.dsp import ComplexFilter, filter_to_ffmpeg_params
+from music_assistant.helpers.family_mode import blocked_item
 from music_assistant.helpers.ffmpeg import (
     FFMpeg,
     add_input_fflag,
@@ -2876,6 +2877,14 @@ class StreamsAudio:
                             raw_seek_position
                             + fade_in_share_seconds(timing_info) * track_playback_speed
                         )
+                # Family Guard may have changed while the outgoing tail played
+                # or the mixer was building. No incoming audio has gone out yet.
+                if _superseded():
+                    continue  # exit at the session check before loading another item
+                if blocked_item(self.mass, queue, queue_track):
+                    queue_track.streamdetails.seek_position = raw_seek_position
+                    await incoming_prefetcher.close()
+                    continue
                 # no fade is credited to this track until one is really rendered below
                 self._report_crossfade_mode(
                     queue.queue_id,
@@ -2895,6 +2904,7 @@ class StreamsAudio:
                 bytes_written = 0
                 crossfade_buffer = bytearray()
                 first_chunk_received = False
+                blocked_before_start = False
                 # the buffer this item plays from, as of its first chunk: a stop detaches it
                 # from the streamdetails before it releases it, which the duration writeback
                 # must see
@@ -2927,6 +2937,11 @@ class StreamsAudio:
                                 queue.display_name,
                             )
                             return
+                        if not first_chunk_received and blocked_item(self.mass, queue, queue_track):
+                            # The guard changed while waiting for the first decoded chunk.
+                            # There is no audio to withdraw or source failure to report.
+                            blocked_before_start = True
+                            break
                         total_chunks_received += 1
                         if not first_chunk_received:
                             first_chunk_received = True
@@ -3170,6 +3185,10 @@ class StreamsAudio:
 
                 #### HANDLE END OF TRACK
                 if not first_chunk_received:
+                    if blocked_before_start:
+                        queue_track.streamdetails.seek_position = raw_seek_position
+                        flow_log.pop()
+                        continue
                     self.logger.warning(
                         "Track %s (%s) on queue %s produced no audio data - skipping",
                         queue_track.name,

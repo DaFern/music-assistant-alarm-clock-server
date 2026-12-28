@@ -10,7 +10,7 @@ import pytest
 from music_assistant_models.enums import PlaybackState, RepeatMode
 from music_assistant_models.errors import InvalidDataError, MediaNotFoundError, QueueEmpty
 from music_assistant_models.media_items import ProviderMapping, Track
-from music_assistant_models.player_queue import PlayerQueue
+from music_assistant_models.player_queue import PlayerQueue, PlayLogEntry
 
 from music_assistant.controllers.player_queues.controller import PlayerQueuesController
 from music_assistant.controllers.player_queues.helpers import build_queue_item
@@ -95,13 +95,94 @@ async def test_listing_evidence_survives_cache(field: str, value: Any, expected:
     ctrl._check_player_permission.assert_called_once_with("car")
 
 
-async def test_repeated_listing_keeps_evidence_and_resumes_clean_flow() -> None:
+@pytest.mark.parametrize("flow", [True, False])
+@pytest.mark.parametrize("state", [PlaybackState.PLAYING, PlaybackState.PAUSED])
+async def test_guard_keeps_clean_buffer_and_playback_state(
+    flow: bool, state: PlaybackState
+) -> None:
+    """Clean audio stays in place even with crossfade and a handed-off successor."""
+    ctrl = _controller(_track("current"), _track("safe"), _track("later", explicit=True))
+    data = ctrl._queue_data["car"]
+    queue = data.queue
+    queue.state = state
+    queue.flow_mode = flow
+    queue.crossfade_enabled = True
+    queue.next_item = data.items[1]
+    queue.index_in_buffer = 1
+    data.next_item_id_enqueued = data.items[1].queue_item_id
+    ctrl._preload_next_item = Mock()
+    await ctrl.set_family_mode("car", True)
+    ctrl._handle_stop.assert_not_awaited()
+    ctrl._play_index.assert_not_awaited()
+    ctrl._preload_next_item.assert_not_called()
+    assert queue.state == state
+    assert queue.next_item is data.items[1]
+    assert family_mode_enabled(queue)
+
+
+async def test_guard_replaces_only_preloaded_explicit_successor() -> None:
+    """Source preparation is not a commitment to mix or play a song."""
+    ctrl = _controller(_track("current"), _track("flagged", explicit=True), _track("safe"))
+    data = ctrl._queue_data["car"]
+    queue = data.queue
+    queue.state = PlaybackState.PLAYING
+    queue.flow_mode = queue.crossfade_enabled = True
+    queue.index_in_buffer = 0
+    queue.next_item = data.items[1]
+    data.next_item_id_preparing = data.items[1].queue_item_id
+    data.flow_mode_stream_log = [PlayLogEntry(item.queue_item_id) for item in data.items[:2]]
+    ctrl._preload_next_item = Mock()
+    await ctrl.set_family_mode("car", True)
+    ctrl._handle_stop.assert_not_awaited()
+    ctrl._play_index.assert_not_awaited()
+    ctrl._preload_next_item.assert_called_once_with("car", data.items[0].queue_item_id)
+    assert queue.next_item is data.items[2]
+
+
+async def test_guard_during_source_resolution_rescreens_in_flight_selection() -> None:
+    """An outstanding next-item request must return the new safe successor."""
+    ctrl = _controller(_track("current"), _track("flagged", explicit=True), _track("safe"))
+    data = ctrl._queue_data["car"]
+
+    async def resolve(**_kwargs: Any) -> MagicMock:
+        await ctrl.set_family_mode("car", True)
+        return MagicMock(duration=None)
+
+    ctrl.mass.streams.audio.get_stream_details.side_effect = resolve
+    assert await ctrl.load_next_queue_item("car", data.items[0].queue_item_id) is data.items[2]
+    assert data.items[1].available
+
+
+@pytest.mark.parametrize("future", [False, True])
+async def test_guard_checks_only_unplayed_flow_entries(future: bool) -> None:
+    """A blocked item between two clean repeats matters only ahead of playback."""
+    ctrl = _controller(_track("current"), _track("flagged", explicit=True), _track("safe"))
+    data = ctrl._queue_data["car"]
+    data.queue.state = PlaybackState.PLAYING
+    data.queue.flow_mode = True
+    data.queue.index_in_buffer = 2
+    data.flow_mode_stream_log = [
+        PlayLogEntry(data.items[i].queue_item_id, seconds_streamed=10) for i in (0, 1, 0, 2)
+    ]
+    data.flow_log_entry_playing = data.flow_mode_stream_log[0 if future else 2]
+    ctrl._item_position = Mock(return_value=4)
+    await ctrl.set_family_mode("car", True)
+    assert ctrl._handle_stop.await_count == int(future)
+    assert ctrl._play_index.await_count == int(future)
+
+
+@pytest.mark.parametrize("handoff", [True, False])
+async def test_repeated_listing_keeps_evidence_and_resumes_clean_flow(handoff: bool) -> None:
     """A repeated track keeps its rating, and a buffered flow resumes at its position."""
     repeated = _track("same", explicit=True)
     ctrl = _controller(_track("current"), repeated, repeated, _track("next"))
     data = ctrl._queue_data["car"]
     data.queue.state = PlaybackState.PLAYING
-    data.queue.flow_mode = True
+    if handoff:
+        data.next_item_id_enqueued = data.items[1].queue_item_id
+    else:
+        data.queue.flow_mode = True
+        data.queue.index_in_buffer = 1
     ctrl._item_position = Mock(return_value=23.5)
     await ctrl.set_family_mode("car", True)
     ctrl._handle_stop.assert_awaited_once()
@@ -258,6 +339,7 @@ async def test_mark_retires_buffered_copy_on_another_guarded_player() -> None:
     car.state = PlaybackState.PLAYING
     car.next_item = ctrl.get_next_item("car", 0)
     car.flow_mode = True
+    car.index_in_buffer = 1
     ctrl._item_position = Mock(return_value=12)
     home = ctrl.get("home")
     home.current_item = build_queue_item("home", _track("missed"), userid=None)

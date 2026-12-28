@@ -1074,6 +1074,8 @@ class StreamsController(CoreController):
 
             plan = await self._plan_item_stream(request, queue, queue_item, player)
 
+            if blocked_item(self.mass, queue, queue_item):
+                raise web.HTTPNotFound(reason="Track excluded by Family Mode")
             if hls_part is not None:
                 return await self._serve_hls(request, queue, queue_item, player, plan)
             if self.serves_as_file(
@@ -1470,6 +1472,10 @@ class StreamsController(CoreController):
                     )
                     break
                 if not served:
+                    if queue_data is not None and blocked_item(
+                        self.mass, queue_data.queue, queue_item
+                    ):
+                        break
                     served = True
                     if queue_data is not None:
                         if loads_next:
@@ -1781,6 +1787,10 @@ class StreamsController(CoreController):
                             queue_item.name,
                             session_id,
                         )
+                        break
+                    if not first_chunk_received and blocked_item(
+                        self.mass, queue_data.queue, queue_item
+                    ):
                         break
                     try:
                         for part in plan.icy.frame(chunk) if plan.icy else (chunk,):

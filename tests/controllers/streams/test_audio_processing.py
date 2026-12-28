@@ -44,7 +44,7 @@ from music_assistant_models.errors import (
     QueueEmpty,
     RetriesExhausted,
 )
-from music_assistant_models.media_items import AudioFormat
+from music_assistant_models.media_items import AudioFormat, Track
 from music_assistant_models.player import PlayerMedia
 from music_assistant_models.player_queue import PlayLogEntry
 from music_assistant_models.streamdetails import StreamDetails
@@ -64,6 +64,7 @@ from music_assistant.controllers.streams.audio_processing import (
 )
 from music_assistant.controllers.streams.smart_fades.models import CrossfadeTimingInfo
 from music_assistant.helpers.dsp import ComplexFilter
+from music_assistant.helpers.family_mode import FAMILY_MODE
 from music_assistant.models.player_protocol import PlayableFormat
 from tests.common import MockProtocol, MockProvider, attach_mock, mock_player_mass
 from tests.controllers.streams.route_rig import (
@@ -2279,9 +2280,42 @@ async def test_flow_source_error_skips_item_without_completing_it() -> None:
     assert streamdetails.duration == 3600
 
 
+def _explicit_track() -> Track:
+    """Return an incoming track with a provider flag."""
+    track = Track(item_id="2", name="blocked", provider="library", provider_mappings=set())
+    track.metadata.explicit = True
+    return track
+
+
+@pytest.mark.asyncio
+async def test_guard_while_waiting_for_first_chunk(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The flow skips newly blocked audio and continues without a source error."""
+    audio, mass, queue, _ = _consumer_flow_context()
+    first, blocked, safe = (_flow_queue_item(name) for name in ("first", "blocked", "safe"))
+    blocked.media_item = _explicit_track()
+    safe.media_item = None
+    mass.player_queues.load_next_queue_item = AsyncMock(side_effect=[blocked, safe, QueueEmpty])
+
+    async def decode(item: Any, **_kwargs: Any) -> AsyncGenerator[bytes]:
+        if item is blocked:
+            queue.extra_attributes = {FAMILY_MODE: True}
+        yield item.queue_item_id.encode()
+
+    monkeypatch.setattr(audio, "get_queue_item_stream", decode)
+    stream = audio.get_queue_flow_stream(
+        queue, first, codec_audio_format(ContentType.PCM_F32LE, 48000, 32), session_id="session-1"
+    )
+    assert [chunk async for chunk in stream] == [b"first", b"safe"]
+    mass.player_queues.report_source_failure.assert_not_called()
+    log = mass.player_queues.queue_data.return_value.flow_mode_stream_log
+    assert [entry.queue_item_id for entry in log] == ["first", "safe"]
+
+
+@pytest.mark.parametrize("enable_guard", [False, True])
 @pytest.mark.asyncio
 async def test_flow_zero_audio_skip_restores_seek_position(
     monkeypatch: pytest.MonkeyPatch,
+    enable_guard: bool,
 ) -> None:
     """A zero-audio item keeps its original seek position when its crossfade is skipped."""
     mass = MagicMock()
@@ -2365,6 +2399,14 @@ async def test_flow_zero_audio_skip_restores_seek_position(
             timing_info=CrossfadeTimingInfo(fadein_trimmed_duration=2, crossfade_duration=8)
         )
     )
+    if enable_guard:
+        skipped_item.media_item = _explicit_track()
+
+        def toggle_during_mix(**_kwargs: Any) -> Any:
+            queue.extra_attributes = {FAMILY_MODE: True}
+            return build.return_value
+
+        build.side_effect = toggle_during_mix
     monkeypatch.setattr(audio.smart_fades_mixer, "build", build)
     eager_seek_positions: list[float] = []
 
@@ -2393,12 +2435,12 @@ async def test_flow_zero_audio_skip_restores_seek_position(
         pass
 
     build.assert_awaited_once()
-    # the prefetcher's early open sees the raw position; the reopen after the failed
-    # handover sees the eager (crossfade-adjusted) one
-    assert len(eager_seek_positions) == 2
-    assert eager_seek_positions[-1] == 32
-    # ... and the zero-audio skip restores the raw position afterwards
     assert skipped_streamdetails.seek_position == raw_seek_position
+    if enable_guard:
+        assert [entry.queue_item_id for entry in queue_data.flow_mode_stream_log] == ["item-1"]
+    else:
+        # The early open sees the raw position; the reopen sees the eager seek.
+        assert eager_seek_positions == [raw_seek_position, 32]
 
 
 @pytest.mark.parametrize(

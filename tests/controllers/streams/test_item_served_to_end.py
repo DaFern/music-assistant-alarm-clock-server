@@ -20,7 +20,7 @@ from music_assistant_models.enums import (
     PlaybackState,
     StreamType,
 )
-from music_assistant_models.media_items import AudioFormat
+from music_assistant_models.media_items import AudioFormat, Track
 from music_assistant_models.queue_item import QueueItem
 from music_assistant_models.streamdetails import StreamDetails
 
@@ -223,6 +223,28 @@ async def _three_chunks() -> AsyncGenerator[bytes]:
     """Yield the audio of an item."""
     for _ in range(3):
         yield b"\0" * 1024
+
+
+async def test_guard_enabled_during_direct_stream_start() -> None:
+    """Filtering an in-flight request before the first byte leaves the item unplayed."""
+    ctrl = _direct_controller()
+    queue_item = _queue_item()
+    queue_item.media_item = Track(
+        item_id="1", name="Explicit", provider="library", provider_mappings=set()
+    )
+
+    async def decode() -> AsyncGenerator[bytes]:
+        ctrl.mass.player_queues.queue_data_or_none.return_value.queue.extra_attributes = {
+            "family_mode": True
+        }
+        yield CHUNK
+
+    stream = ctrl._follow_single_item_stream(
+        decode(), queue_item, SESSION_ID, loads_next=True, faded_in=False
+    )
+    assert [chunk async for chunk in stream] == []
+    ctrl.mass.player_queues.track_loaded_in_buffer.assert_not_called()
+    ctrl._queue_stream_requests.mark_served_to_end.assert_not_called()
 
 
 async def test_a_direct_stream_read_to_its_end_was_served_to_its_end() -> None:

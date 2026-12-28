@@ -659,11 +659,11 @@ class PlayerQueuesController(
         # Never hold one speaker lock while waiting on another. Re-evaluate
         # current and buffered items after locking, including concurrent undos.
         for other_id, other in list(self._queue_data.items()):
-            if other_id == queue_id or not self._affected_by_mark(other.queue, changed, enabled):
+            if other_id == queue_id or not self._affected_by_mark(other, changed, enabled):
                 continue
             async with self.mass.players.get_group_and_player_lock(other_id):
                 if self._queue_data.get(other_id) is other and self._affected_by_mark(
-                    other.queue, changed, enabled
+                    other, changed, enabled
                 ):
                     await self._refresh_explicit_mark(other, changed, enabled)
 
@@ -2691,11 +2691,11 @@ class PlayerQueuesController(
         if cur_index is None:
             # this is just a guard for bad data
             raise QueueEmpty("Invalid item id for queue given.")
-        next_item: QueueItem | None = None
         idx = 0
         cursor = cur_index
         screened: set[str] = set()
-        while True:
+        next_item: QueueItem | None = None
+        while next_item is None:
             next_index = self._get_next_index(queue_id, cursor)
             if next_index is None:
                 raise QueueEmpty("No more tracks left in the queue.")
@@ -2720,9 +2720,13 @@ class PlayerQueuesController(
                     cur_index, cursor, idx = rebuilt_index, rebuilt_index, 0
                     screened.clear()
                     continue
+                # Guard or a household mark may have changed during source resolution.
+                if blocked_item(self.mass, queue, queue_item):
+                    screened.add(queue_item.queue_item_id)
+                    cursor = next_index
+                    continue
                 # we're all set, this is our next item
                 next_item = queue_item
-                break
             except FamilyModeBlocked:
                 screened.add(queue_item.queue_item_id)
                 cursor = next_index
@@ -2740,9 +2744,6 @@ class PlayerQueuesController(
         if idx != 0:
             # we skipped some items, signal a queue items update
             self.update_items(queue_id, self._queue_data[queue_id].items)
-        if next_item is None:
-            raise QueueEmpty("No more (playable) tracks left in the queue.")
-
         # carry playback_speed forward across consecutive audiobook/podcast items
         current_item = self.get_item(queue_id, current_item_id)
         if (
@@ -3396,14 +3397,51 @@ class PlayerQueuesController(
         else:
             queue.extra_attributes.pop(CURRENT_EXPLICIT, None)
 
-    def _affected_by_mark(self, queue: PlayerQueue, changed: set[str], enabled: bool) -> bool:
+    def _family_buffered_items(self, data: PlayerQueueData) -> Iterator[QueueItem]:
+        """Yield tracks committed to the player or mixer, excluding past flow entries."""
+        queue = data.queue
+        buffered = self.get_item(queue.queue_id, queue.index_in_buffer)
+        if buffered is not None and buffered is not queue.current_item:
+            yield buffered
+        if data.next_item_id_enqueued:
+            handed = self.get_item(queue.queue_id, data.next_item_id_enqueued)
+            if handed is not None and handed is not queue.current_item and handed is not buffered:
+                yield handed
+        if not queue.flow_mode or not queue.current_item:
+            return
+        # A flow can span several short tracks, even wrapping on repeat. Use the
+        # actual playing pass, falling back to the first match before the first
+        # position report or after a player probe replaced the log.
+        log = data.flow_mode_stream_log
+        start = None
+        for index in range(len(log) - 1, -1, -1):
+            entry = log[index]
+            if entry.queue_item_id == queue.current_item.queue_item_id:
+                start = index
+                if entry is data.flow_log_entry_playing:
+                    break
+        if start is None:
+            return
+        for entry in log[start + 1 :]:
+            # The open tail enters the log before decoding. Its first chunk
+            # advances index_in_buffer, already checked above.
+            if not entry.seconds_streamed:
+                continue
+            item = self.get_item(queue.queue_id, entry.queue_item_id)
+            if item is not None and item is not buffered:
+                yield item
+
+    def _affected_by_mark(self, data: PlayerQueueData, changed: set[str], enabled: bool) -> bool:
         """Limit updates to players showing or about to play the affected track."""
+        queue = data.queue
         if matches_mark(queue.current_item, changed):
             return True
         if not family_mode_enabled(queue) or queue.current_index is None:
             return False
         if enabled:
-            return matches_mark(queue.next_item, changed)
+            return matches_mark(queue.next_item, changed) or any(
+                matches_mark(item, changed) for item in self._family_buffered_items(data)
+            )
         return matches_mark(self.get_next_item(queue.queue_id, queue.current_index), changed)
 
     async def _refresh_explicit_mark(
@@ -3415,7 +3453,11 @@ class PlayerQueuesController(
         if family_mode_enabled(queue) and self._has_player_permission(queue_id):
             if enabled and any(
                 matches_mark(item, changed) and explicit_status(self.mass, item) == "manual"
-                for item in (queue.current_item, queue.next_item)
+                for item in (
+                    queue.current_item,
+                    queue.next_item,
+                    *self._family_buffered_items(data),
+                )
             ):
                 await self._apply_family_filter(data)
                 return
@@ -3430,6 +3472,7 @@ class PlayerQueuesController(
         enabled = family_mode_enabled(queue)
         index = queue.current_index
         current = queue.current_item
+        previous_next = queue.next_item
         queue.next_item = self.get_next_item(queue_id, index) if index is not None else None
         self.signal_update(queue_id)
         if (
@@ -3441,14 +3484,10 @@ class PlayerQueuesController(
             and index is not None
         ):
             skip = blocked_item(self.mass, queue, current)
-            # A device may already hold the next song, or mixed audio from a flow.
-            # Retire that session before it can play through the new filter.
-            if (
-                skip
-                or queue.flow_mode
-                or queue.crossfade_enabled
-                or data.next_item_id_enqueued
-                or (queue.index_in_buffer is not None and queue.index_in_buffer != index)
+            # A prepared source can still be skipped in place. Only withdraw
+            # the stream if blocked audio is already playing or committed.
+            if skip or any(
+                blocked_item(self.mass, queue, item) for item in self._family_buffered_items(data)
             ):
                 playing = queue.state == PlaybackState.PLAYING
                 target = queue.next_item if skip else current
@@ -3458,7 +3497,8 @@ class PlayerQueuesController(
                     await self._play_index(queue_id, target.queue_item_id, position, False)
                 return
         if enabled and queue.active and queue.state == PlaybackState.PLAYING and current:
-            self._preload_next_item(queue_id, current.queue_item_id)
+            if queue.next_item is not previous_next:
+                self._preload_next_item(queue_id, current.queue_item_id)
         else:
             self.update_next_item_on_player(queue_id, force=True)
         self.release_unneeded_audio(queue_id)

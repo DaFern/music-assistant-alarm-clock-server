@@ -44,6 +44,21 @@ The main orchestrator that manages:
 - Serves API documentation (`/api-docs`)
 - Handles image proxy and audio preview endpoints
 
+### TV sign-in with a phone
+
+On a direct WebSocket, `auth/tv/start` returns a QR address (`url`), a `pair_id`
+and a six-digit `pin` for comparison. The phone must reach the advertised MA
+address and Home Assistant. Scanning `/auth/tv` starts Home Assistant OAuth with
+its own state, browser cookie and PKCE verifier. `/auth/tv/callback` shows the
+account and number. Only an explicit POST to `/auth/tv/confirm` approves access.
+The phone never receives the TV session. The TV polls `auth/tv/poll` with
+`pair_id` every two seconds; only the original socket can collect the normal
+short-lived `access_token` once and use it with `auth`.
+
+Requests expire after three minutes. A replacement, `auth/tv/cancel`, denial or
+socket disconnect invalidates the previous request. The server holds at most 64
+in-memory requests. Use a trusted network or HTTPS as with other direct logins.
+
 ### 2. AuthenticationManager ([auth.py](auth.py))
 
 Handles all authentication and user management:

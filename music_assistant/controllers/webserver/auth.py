@@ -70,6 +70,7 @@ from music_assistant.controllers.webserver.helpers.login_flow import (
     RedirectTarget,
     verify_pkce,
 )
+from music_assistant.controllers.webserver.helpers.tv_login import TvLogins
 from music_assistant.helpers.api import api_command
 from music_assistant.helpers.database import DatabaseConnection
 from music_assistant.helpers.datetime import utc
@@ -159,6 +160,7 @@ class AuthenticationManager:
         # Stops concurrent exchanges from passing the rate limit check before failures land
         self._join_code_exchange_lock = asyncio.Lock()
         self.pending_logins = PendingLoginStore()
+        self.tv_logins = TvLogins()
         self._auth_exchange_rate_limiter = LoginRateLimiter(subject="client")
         # Serialises the read-modify-write of the user access filters
         self._user_filter_lock = asyncio.Lock()
@@ -1098,6 +1100,46 @@ class AuthenticationManager:
         return to the remote app.
         """
         return await self.get_login_providers()
+
+    @api_command("auth/tv/start", authenticated=False)
+    async def start_tv_login(self) -> dict[str, str]:
+        """Request phone approval for this direct WebSocket connection."""
+        client = self._get_calling_client()
+        if not client or client.auth_transport is not AuthTransport.DIRECT:
+            raise AuthenticationFailed("TV sign-in requires a direct WebSocket")
+        await self._sync_ha_oauth_provider()
+        if "homeassistant" not in self.login_providers:
+            raise AuthenticationFailed("Home Assistant sign-in is unavailable")
+        base = self.webserver.get_auth_callback_base(
+            AuthTransport.DIRECT, request_host=client.request_host
+        )
+        return self.tv_logins.start(client.client_id, base.rstrip("/"))
+
+    @api_command("auth/tv/poll", authenticated=False)
+    async def poll_tv_login(self, pair_id: str) -> dict[str, str]:
+        """Collect a normal session once, only on the socket that requested it."""
+        client = self._get_calling_client()
+        if not client or client.auth_transport is not AuthTransport.DIRECT:
+            return {"status": "expired"}
+        try:
+            user_id = self.tv_logins.take(client.client_id, pair_id)
+        except AuthenticationFailed:
+            return {"status": "expired"}
+        if not user_id:
+            return {"status": "pending"}
+        user = await self.get_user(user_id)
+        if not user or not user.enabled or self._get_calling_client() is not client:
+            return {"status": "expired"}
+        token = await self.create_token(user, name="MA Family TV")
+        return {"status": "approved", "access_token": token}
+
+    @api_command("auth/tv/cancel", authenticated=False)
+    async def cancel_tv_login(self, pair_id: str) -> dict[str, str]:
+        """Withdraw a TV sign-in before the session is issued."""
+        if client := self._get_calling_client():
+            with contextlib.suppress(AuthenticationFailed):
+                self.tv_logins.take(client.client_id, pair_id, cancel=True)
+        return {"status": "expired"}
 
     @api_command("auth/authorization_url", authenticated=False)
     async def get_auth_url(

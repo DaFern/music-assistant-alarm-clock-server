@@ -485,6 +485,9 @@ class WebserverController(CoreController):
         routes.append(("GET", "/auth/providers", self._handle_auth_providers))
         routes.append(("GET", "/auth/authorize", self._handle_auth_authorize))
         routes.append(("GET", "/auth/callback", self._handle_auth_callback))
+        routes.append(("GET", "/auth/tv", self._handle_tv_scan))
+        routes.append(("GET", "/auth/tv/callback", self._handle_tv_callback))
+        routes.append(("POST", "/auth/tv/confirm", self.auth.tv_logins.confirm))
         # add first-time setup routes
         routes.append(("GET", "/setup", self._handle_setup_page))
         routes.append(("POST", "/setup", self._handle_setup))
@@ -615,6 +618,7 @@ class WebserverController(CoreController):
     def unregister_websocket_client(self, client: WebsocketClientHandler) -> None:
         """Unregister a WebSocket client."""
         self.clients.discard(client)
+        self.auth.tv_logins.disconnect(client.client_id)
 
     def disconnect_websockets_for_token(self, token_id: str) -> None:
         """
@@ -1431,6 +1435,18 @@ class WebserverController(CoreController):
         except Exception:
             self.logger.exception("Error during OAuth authorization")
             return web.json_response({"error": "Authorization failed"}, status=500)
+
+    async def _handle_tv_scan(self, request: web.Request) -> web.Response:
+        """Open Home Assistant sign-in on the phone scanning the TV code."""
+        return await self.auth.tv_logins.scan(
+            request, self.auth.login_providers.get("homeassistant")
+        )
+
+    async def _handle_tv_callback(self, request: web.Request) -> web.Response:
+        """Ask the signed-in user to confirm the number on the TV."""
+        return await self.auth.tv_logins.callback(
+            request, self.auth.login_providers.get("homeassistant")
+        )
 
     async def _handle_auth_callback(self, request: web.Request) -> web.Response:
         """Handle OAuth callback."""

@@ -69,12 +69,23 @@ def remember_track_flags(item: QueueItem) -> bool:
     return False
 
 
-def _track_keys(track: Track) -> set[str]:
+def _track_keys(track: Track, *, include_legacy: bool = False) -> set[str]:
     """Match a library recording and its exact source copies, never a title or artist."""
     identities = {(track.provider, track.item_id)}
     if track.provider == "library" and track.provider_mappings:
         # Library row numbers can be reused after a rescan. Keep stable source IDs instead.
         identities = {(m.provider_instance, m.item_id) for m in track.provider_mappings}
+    elif track.provider != "library":
+        # Streaming listings may name the service rather than the source. Use
+        # the same unambiguous mapping as the list editor for new marks, but
+        # keep recognising and undoing existing domain-based player marks.
+        sources = {
+            (m.provider_instance, m.item_id)
+            for m in track.provider_mappings
+            if m.provider_domain == track.provider and m.item_id == track.item_id
+        }
+        if len(sources) == 1:
+            identities = identities | sources if include_legacy else sources
     return {
         hashlib.sha256(f"{len(provider)}:{provider}{item_id}".encode()).hexdigest()
         for provider, item_id in identities
@@ -88,16 +99,28 @@ def _marks(mass: MusicAssistant) -> dict[str, list[str]]:
 
 
 def _marked(track: Track, marks: dict[str, list[str]]) -> bool:
-    return bool(marks) and any(key in marks for key in _track_keys(track))
+    return bool(marks) and any(key in marks for key in _track_keys(track, include_legacy=True))
 
 
 def explicit_status(mass: MusicAssistant, item: QueueItem | None) -> str | None:
     """Only a manual mark is reversible; detection always takes precedence."""
     if item is None or not isinstance(item.media_item, Track):
         return None
-    if item.extra_attributes.get(_FLAGGED) is True or flagged_track(item.media_item):
+    if item.extra_attributes.get(_FLAGGED) is True:
         return "detected"
-    return "manual" if _marked(item.media_item, _marks(mass)) else "unmarked"
+    return track_status(mass, item.media_item)
+
+
+def track_status(mass: MusicAssistant, track: Track) -> str:
+    """Rate a full recording without enqueuing it or dropping its lyrics."""
+    if flagged_track(track):
+        return "detected"
+    return "manual" if _marked(track, _marks(mass)) else "unmarked"
+
+
+def recording_revision(track: Track) -> str:
+    """Bind a list action to the source identities seen before a possible rescan."""
+    return hashlib.sha256("".join(sorted(_track_keys(track))).encode()).hexdigest()
 
 
 def matches_mark(item: QueueItem | None, changed: set[str]) -> bool:
@@ -105,21 +128,22 @@ def matches_mark(item: QueueItem | None, changed: set[str]) -> bool:
     return bool(
         item
         and isinstance(item.media_item, Track)
-        and not _track_keys(item.media_item).isdisjoint(changed)
+        and not _track_keys(item.media_item, include_legacy=True).isdisjoint(changed)
     )
 
 
-def set_manual_mark(mass: MusicAssistant, item: QueueItem, enabled: bool) -> set[str]:
+def set_manual_mark(mass: MusicAssistant, item: QueueItem | Track, enabled: bool) -> set[str]:
     """Change a recording's local mark and return the affected source keys."""
-    status = explicit_status(mass, item)
-    if not isinstance(item.media_item, Track) or status == "detected":
+    track = item if isinstance(item, Track) else item.media_item
+    status = track_status(mass, item) if isinstance(item, Track) else explicit_status(mass, item)
+    if not isinstance(track, Track) or status == "detected":
         raise InvalidDataError("Only manual explicit marks can be edited")
     if (status == "manual") == enabled:
         return set()
     # Publish a new snapshot in one event-loop turn. A pool worker can still be
     # screening against the previous one, and playback checks the latest again.
     marks = _marks(mass).copy()
-    keys = _track_keys(item.media_item)
+    keys = _track_keys(track, include_legacy=not enabled)
     if enabled:
         marks.update(dict.fromkeys(keys, sorted(keys)))
     else:

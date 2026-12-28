@@ -618,6 +618,14 @@ after resolving the track. Exclusions do not delete items or mark them unavailab
 The same checks screen Autoplay and managed mix pools before selection. Live radio
 and sources outside Music Assistant's track queue are not filtered.
 
+Library, album and playlist rows request up to 50 IDs per source through
+`player_queues/track_ratings`. `player_queues/mark_track_explicit` requires library
+read/write and queue control. It resolves the recording again and checks its source
+revision, including after a rescan. Both editing paths send a `family_explicit`
+refresh hint without track data. Clients refetch only their own visible rows.
+For recordings outside the library, reads reuse bounded, per-user album and
+playlist page data. Only an edit looks up the individual track on its exact source.
+
 The current track's `current_explicit` queue attribute is `detected`, `manual` or
 `unmarked`, independent of the switch. It is absent for non-tracks. The E button
 uses `player_queues/mark_explicit` with the expected queue item ID and desired

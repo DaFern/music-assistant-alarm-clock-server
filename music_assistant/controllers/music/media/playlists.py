@@ -329,7 +329,7 @@ class PlaylistController(MediaControllerBase[Playlist]):
                 )
         if favorite is not None:
             items = [item for item in items if item.favorite is favorite]
-        return apply_listing(
+        page = apply_listing(
             items,
             ListingType.PLAYLIST_TRACKS,
             search=search,
@@ -339,6 +339,9 @@ class PlaylistController(MediaControllerBase[Playlist]):
             offset=offset,
             random_seed=random_seed,
         )
+        if (queues := getattr(self.mass, "player_queues", None)) is not None:
+            queues.remember_rating_page(page)
+        return page
 
     async def iter_tracks(
         self,

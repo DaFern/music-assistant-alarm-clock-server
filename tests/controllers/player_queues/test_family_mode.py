@@ -3,18 +3,26 @@
 from __future__ import annotations
 
 import json
+from collections import OrderedDict
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, Mock
 
 import pytest
-from music_assistant_models.enums import PlaybackState, RepeatMode
-from music_assistant_models.errors import InvalidDataError, MediaNotFoundError, QueueEmpty
+from music_assistant_models.auth import User, UserRole
+from music_assistant_models.enums import PlaybackState, ProviderType, RepeatMode
+from music_assistant_models.errors import (
+    InsufficientPermissions,
+    InvalidDataError,
+    MediaNotFoundError,
+    QueueEmpty,
+)
 from music_assistant_models.media_items import ProviderMapping, Track
 from music_assistant_models.player_queue import PlayerQueue, PlayLogEntry
 
 from music_assistant.controllers.player_queues.controller import PlayerQueuesController
 from music_assistant.controllers.player_queues.helpers import build_queue_item
 from music_assistant.controllers.player_queues.state import PlayerQueueData
+from music_assistant.controllers.webserver.helpers.auth_middleware import user_auth_context
 from music_assistant.helpers.family_mode import (
     CURRENT_EXPLICIT,
     FAMILY_MODE,
@@ -55,6 +63,7 @@ def _controller(*tracks: Track) -> Any:
     ctrl.update_next_item_on_player = Mock()
     ctrl.release_unneeded_audio = Mock()
     ctrl._queue_data = {}
+    ctrl._listed_tracks = OrderedDict()
     for key in ("car", "home"):
         items = (
             [build_queue_item(key, track, userid=None) for track in tracks] if key == "car" else []
@@ -243,6 +252,119 @@ async def test_all_flagged_stops_even_on_repeat_all(state: PlaybackState) -> Non
     with pytest.raises(MediaNotFoundError, match="Family Mode"):
         await ctrl._load_start_item("car", data, 0, 0, False)
     ctrl.mass.streams.audio.get_stream_details.assert_not_awaited()
+
+
+def _library_track(row: str, source_id: str, **metadata: Any) -> Track:
+    track = _track(row, **metadata)
+    track.provider_mappings = {
+        ProviderMapping(item_id=source_id, provider_domain="plex", provider_instance="plex-a")
+    }
+    return track
+
+
+async def test_list_mark_skips_guarded_recording_and_undo_from_an_idle_list() -> None:
+    """An album row and a provider playlist entry see the same mark without playing either."""
+    row = _library_track("10", "42")
+    clean = _library_track("11", "43")
+    ctrl = _controller(row, clean)
+    car = ctrl.get("car")
+    car.state = PlaybackState.PLAYING
+    car.extra_attributes[FAMILY_MODE] = True
+    music = ctrl.mass.music
+    music.tracks.get_library_items_by_query = AsyncMock(return_value=[row, clean])
+    music.tracks.get_library_items_by_prov_id = AsyncMock(return_value=[row])
+    music.get_visible_provider.return_value = Mock(type=ProviderType.MUSIC, domain="plex")
+    with user_auth_context(User(user_id="one", username="one", role=UserRole.USER)):
+        ratings = await ctrl.track_ratings("library", ["10", "11"])
+        music.tracks.get_library_items_by_query.assert_awaited_once()
+        assert ratings["10"]["status"] == "unmarked"
+        await ctrl.mark_track_explicit("library", "10", ratings["10"]["revision"], True)
+        ctrl._play_index.assert_awaited_once_with(
+            "car", ctrl._queue_data["car"].items[1].queue_item_id, 0, False
+        )
+        assert explicit_status(ctrl.mass, car.current_item) == "manual"
+        assert (await ctrl.track_ratings("library", ["11"]))["11"]["status"] == "unmarked"
+        ctrl._queue_data.clear()
+        rating = (await ctrl.track_ratings("plex-a", ["42"]))["42"]
+        assert rating["status"] == "manual"
+        await ctrl.mark_track_explicit("plex-a", "42", rating["revision"], False)
+        assert (await ctrl.track_ratings("library", ["10"]))["10"]["status"] == "unmarked"
+        assert ctrl.mass.signal_event.call_count == 2
+        assert ctrl.mass.signal_event.call_args.args[1:] == (
+            "family_explicit",
+            {"event": "refresh"},
+        )
+
+
+async def test_rating_access_rescan_and_detected_flags() -> None:
+    """Never rate a hidden, replaced or automatically flagged recording from a stale UI."""
+    ctrl = _controller(_track("other"))
+    music = ctrl.mass.music
+    row = _library_track("10", "42")
+    lookup = music.tracks.get_library_items_by_query = AsyncMock(return_value=[row])
+    with user_auth_context(None), pytest.raises(InsufficientPermissions):
+        await ctrl.track_ratings("library", ["10"])
+    guest = User(user_id="g", username="g", role=UserRole.GUEST)
+    with user_auth_context(guest), pytest.raises(InsufficientPermissions):
+        await ctrl.mark_track_explicit("library", "10", "forged", True)
+    lookup.assert_not_awaited()
+    with user_auth_context(User(user_id="one", username="one", role=UserRole.USER)):
+        with pytest.raises(InvalidDataError):
+            await ctrl.track_ratings("library", ["10"] * 51)
+        music.get_visible_provider.return_value = None
+        assert not await ctrl.track_ratings("plex-b", ["42"])
+        music.tracks.get_library_items_by_prov_id.assert_not_called()
+        revision = (await ctrl.track_ratings("library", ["10"]))["10"]["revision"]
+        music.is_item_playable_for_user.return_value = False
+        assert not await ctrl.track_ratings("library", ["10"])
+        with pytest.raises(InvalidDataError):
+            await ctrl.mark_track_explicit("library", "10", revision, True)
+        music.is_item_playable_for_user.return_value = True
+        lookup.return_value = [_library_track("10", "replacement")]
+        with pytest.raises(InvalidDataError):
+            await ctrl.mark_track_explicit("library", "10", revision, True)
+        lookup.return_value = [_library_track("10", "42", lrc_lyrics="[00:02] shit")]
+        assert (await ctrl.track_ratings("library", ["10"]))["10"]["status"] == "detected"
+        with pytest.raises(InvalidDataError):
+            await ctrl.mark_track_explicit("library", "10", revision, False)
+    ctrl.mass.config.set.assert_not_called()
+
+
+async def test_playlist_rating_rechecks_exact_source_after_fetch() -> None:
+    """No fallback to another account, even if availability changes during lookup."""
+    ctrl = _controller(_track("other"))
+    music = ctrl.mass.music
+    source = Mock(type=ProviderType.MUSIC, domain="plex")
+    music.get_visible_provider.return_value = source
+    music.tracks.get_library_items_by_prov_id = AsyncMock(return_value=[])
+    track = _library_track("42", "42")
+    track.provider = "plex"
+    music.tracks.get_provider_item = AsyncMock(return_value=track)
+    with user_auth_context(User(user_id="one", username="one", role=UserRole.USER)):
+        ctrl.remember_rating_page([track])
+        rating = (await ctrl.track_ratings("plex-a", ["42"]))["42"]
+        assert rating["status"] == "unmarked"
+        music.tracks.get_provider_item.assert_not_awaited()
+        with user_auth_context(User(user_id="two", username="two", role=UserRole.USER)):
+            assert not await ctrl.track_ratings("plex-a", ["42"])
+        music.get_visible_provider.side_effect = [source, source, source, None]
+        with pytest.raises(InvalidDataError):
+            await ctrl.mark_track_explicit("plex-a", "42", rating["revision"], True)
+        music.tracks.get_provider_item.assert_awaited_once_with(
+            "42", "plex-a", allow_fallback=False, strict_provider_instance=True
+        )
+        ctrl.mass.config.set.assert_not_called()
+        music.get_visible_provider.side_effect = None
+        await ctrl.mark_track_explicit("plex-a", "42", rating["revision"], True)
+        assert (await ctrl.track_ratings("plex-a", ["42"]))["42"]["status"] == "manual"
+        queued = build_queue_item("car", track, userid=None)
+        assert explicit_status(ctrl.mass, queued) == "manual"
+        other = _library_track("42", "42")
+        other.provider = "plex"
+        other.provider_mappings = {
+            ProviderMapping(item_id="42", provider_domain="plex", provider_instance="plex-b")
+        }
+        assert explicit_status(ctrl.mass, build_queue_item("car", other, userid=None)) == "unmarked"
 
 
 async def test_household_mark_survives_restart_and_undo_from_source_copy() -> None:

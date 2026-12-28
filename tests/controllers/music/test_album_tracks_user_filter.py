@@ -16,6 +16,8 @@ from music_assistant_models.media_items import (
     UniqueList,
 )
 
+from music_assistant.controllers.player_queues import PlayerQueuesController
+from music_assistant.controllers.webserver.helpers.auth_middleware import user_auth_context
 from music_assistant.mass import MusicAssistant
 from tests.common import set_music_source_access
 
@@ -97,6 +99,29 @@ async def test_album_tracks_respect_user_music_sources(mass: MusicAssistant) -> 
             db_album.item_id, "library", in_library_only=True
         )
         assert {track.name for track in filtered_library_tracks} == {"Track Local"}
+
+
+async def test_album_rating_page_only_returns_authorized_recordings(mass: MusicAssistant) -> None:
+    """Exercise the actual library SQL with an inaccessible row in the same batch."""
+    album = await _seed_album_with_mixed_provider_tracks(mass)
+    first, second = await mass.music.albums.tracks(album.item_id, "library")
+    set_music_source_access(
+        mass,
+        {
+            "prov_a_inst": ProviderAccess(owner="user-a", sharing=ProviderSharing.PRIVATE),
+            "prov_b_inst": ProviderAccess(owner="user-b", sharing=ProviderSharing.PRIVATE),
+        },
+    )
+    queues = PlayerQueuesController(mass)
+    with user_auth_context(User(user_id="user-a", username="user-a", role=UserRole.USER)):
+        ids = [first.item_id, second.item_id]
+        ratings = await queues.track_ratings("library", ids)
+        assert list(ratings) == [first.item_id]
+        assert ratings[first.item_id]["status"] == "unmarked"
+        await queues.mark_track_explicit(
+            "library", first.item_id, ratings[first.item_id]["revision"], True
+        )
+        assert (await queues.track_ratings("library", ids))[first.item_id]["status"] == "manual"
 
 
 async def test_album_tracks_can_filter_to_the_current_users_favorites(

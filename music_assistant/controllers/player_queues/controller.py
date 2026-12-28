@@ -12,6 +12,7 @@ import functools
 import random
 import re
 import time
+from collections import OrderedDict
 from contextlib import AsyncExitStack, ExitStack, contextmanager, suppress
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, Final, cast
@@ -25,6 +26,7 @@ from music_assistant_models.enums import (
     PlaybackState,
     PlayerType,
     ProtocolRole,
+    ProviderType,
     QueueOption,
     RepeatMode,
     SortDirection,
@@ -130,7 +132,9 @@ from music_assistant.helpers.family_mode import (
     explicit_status,
     family_mode_enabled,
     matches_mark,
+    recording_revision,
     set_manual_mark,
+    track_status,
 )
 from music_assistant.helpers.one_shot_briefing import (
     MixLevels,
@@ -138,12 +142,13 @@ from music_assistant.helpers.one_shot_briefing import (
     prepare_briefing,
 )
 from music_assistant.helpers.plugin_engines import get_tts_engines
+from music_assistant.helpers.provider_access import has_visible_source, visible_playback_sources
 from music_assistant.helpers.uri import parse_uri
 from music_assistant.models.music_provider import ProviderStreamLimitError
 from music_assistant.models.player import Player, PlayerMedia
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Iterator
+    from collections.abc import Awaitable, Callable, Iterator, Sequence
 
     from music_assistant_models import BackgroundTask
     from music_assistant_models.config_entries import (
@@ -334,6 +339,7 @@ class PlayerQueuesController(
         # server-side per-queue records, keyed by queue_id; each bundles the wire PlayerQueue with
         # its items, dynamic-source items and runtime-only state (see PlayerQueueData)
         self._queue_data: dict[str, PlayerQueueData] = {}
+        self._listed_tracks: OrderedDict[tuple[str, str, str], Track] = OrderedDict()
         # stateful helper services (own per-queue state + lifecycle), constructed with self
         self._autoplay = Autoplay(self)
         self._smart_shuffle = SmartShuffle(self)
@@ -654,18 +660,62 @@ class PlayerQueuesController(
                 raise InvalidDataError("The current queue item changed")
             if not (changed := set_manual_mark(self.mass, current, enabled)):
                 return
+            self.mass.signal_event(
+                EventType.PROVIDER_EVENT, "family_explicit", {"event": "refresh"}
+            )
             await self._refresh_explicit_mark(data, changed, enabled)
+        await self._refresh_marked_queues(changed, enabled, queue_id)
 
-        # Never hold one speaker lock while waiting on another. Re-evaluate
-        # current and buffered items after locking, including concurrent undos.
-        for other_id, other in list(self._queue_data.items()):
-            if other_id == queue_id or not self._affected_by_mark(other, changed, enabled):
+    @api_command("player_queues/track_ratings", required_scope=Scope.LIBRARY_READ)
+    async def track_ratings(self, provider: str, item_ids: list[str]) -> dict[str, dict[str, str]]:
+        """Read a page of ratings, without disclosing hidden recordings or their aliases."""
+        tracks = await self._rating_tracks(provider, item_ids)
+        return {
+            key: {"status": track_status(self.mass, track), "revision": recording_revision(track)}
+            for key, track in tracks.items()
+        }
+
+    @api_command("player_queues/mark_track_explicit", required_scope=Scope.LIBRARY_WRITE)
+    async def mark_track_explicit(
+        self, provider: str, item_id: str, revision: str, enabled: bool
+    ) -> None:
+        """Edit an accessible recording directly, independently of the selected speaker."""
+        user = get_current_user()
+        if (
+            not user
+            or not has_scope(user, Scope.QUEUES_CONTROL)
+            or not has_scope(user, Scope.LIBRARY_WRITE)
+        ):
+            raise InsufficientPermissions("Library write and queue control required")
+        track = (await self._rating_tracks(provider, [item_id], editing=True)).get(item_id)
+        if not track or recording_revision(track) != revision:
+            raise InvalidDataError("Track changed or unavailable")
+        if changed := set_manual_mark(self.mass, track, enabled):
+            # Invalidate even if no player currently holds this recording.
+            self.mass.signal_event(
+                EventType.PROVIDER_EVENT, "family_explicit", {"event": "refresh"}
+            )
+            await self._refresh_marked_queues(changed, enabled)
+
+    def remember_rating_page(self, items: Sequence[object]) -> None:
+        """Keep bounded evidence for catalogue rows without fetching each track individually."""
+        if not (user := get_current_user()) or not has_scope(user, Scope.LIBRARY_READ):
+            return
+        for item in items[:500]:
+            if not isinstance(item, Track) or item.provider == "library":
                 continue
-            async with self.mass.players.get_group_and_player_lock(other_id):
-                if self._queue_data.get(other_id) is other and self._affected_by_mark(
-                    other, changed, enabled
-                ):
-                    await self._refresh_explicit_mark(other, changed, enabled)
+            for mapping in item.provider_mappings:
+                if item.provider not in (mapping.provider_instance, mapping.provider_domain):
+                    continue
+                if mapping.item_id != item.item_id:
+                    continue
+                key = (user.user_id, mapping.provider_instance, item.item_id)
+                self._listed_tracks[key] = replace(
+                    item, provider=mapping.provider_instance, provider_mappings={mapping}
+                )
+                self._listed_tracks.move_to_end(key)
+                if len(self._listed_tracks) > 2000:
+                    self._listed_tracks.popitem(last=False)
 
     @api_command(
         "player_queues/shuffle",
@@ -3389,6 +3439,105 @@ class PlayerQueuesController(
                 queue_data.items_cache_dirty = False
         except Exception as err:  # noqa: BLE001 - a failed save must not stop the others on shutdown
             self.logger.warning("Failed to persist the queue for %s - %s", queue_id, err)
+
+    async def _rating_tracks(
+        self, provider: str, item_ids: list[str], *, editing: bool = False
+    ) -> dict[str, Track]:
+        """Resolve only server-owned track data. Never treat a submitted ID as a URI."""
+        user = get_current_user()
+        if not user or not has_scope(user, Scope.LIBRARY_READ):
+            raise InsufficientPermissions("Library access required")
+        if (
+            not provider
+            or not 0 < len(item_ids) <= 50
+            or any(not key or len(key) > 1024 for key in item_ids)
+        ):
+            raise InvalidDataError("Invalid rating request")
+        requested = set(item_ids)
+        if provider == "library":
+            if any(not re.fullmatch(r"[0-9]{1,18}", key) for key in requested):
+                raise InvalidDataError("Invalid library track ID")
+            params = {f"id_{i}": int(key) for i, key in enumerate(requested)}
+            placeholders = ", ".join(f":{param}" for param in params)
+            rows = await self.mass.music.tracks.get_library_items_by_query(
+                extra_query_parts=[f"WHERE tracks.item_id IN ({placeholders})"],
+                extra_query_params=params,
+                in_library_only=False,
+            )
+            found = {row.item_id: row for row in rows if row.item_id in requested}
+        else:
+            found = await self._provider_rating_tracks(provider, requested, editing=editing)
+        return {
+            key: track
+            for key, track in found.items()
+            if track.provider_mappings
+            and has_visible_source(self.mass, track.provider_mappings, user)
+            and self.mass.music.is_item_playable_for_user(track, user)
+        }
+
+    async def _provider_rating_tracks(
+        self, provider: str, requested: set[str], *, editing: bool
+    ) -> dict[str, Track]:
+        """Use exact source mappings for album and playlist rows, preferring local metadata."""
+        music = self.mass.music
+        user = get_current_user()
+        source = music.get_visible_provider(provider, strict=True)
+        if not user or not source or source.type != ProviderType.MUSIC or source.domain == "builtin":
+            return {}
+
+        def accessible() -> bool:
+            allowed = visible_playback_sources(self.mass, user)
+            return (allowed is None or provider in allowed) and music.get_visible_provider(
+                provider, strict=True
+            ) is source
+
+        if not accessible():
+            return {}
+        rows = await music.tracks.get_library_items_by_prov_id(
+            provider_instance=provider, provider_item_ids=list(requested)
+        )
+        found = {
+            mapping.item_id: row
+            for row in rows
+            for mapping in row.provider_mappings
+            if mapping.provider_instance == provider and mapping.item_id in requested
+        }
+        for key in requested.difference(found):
+            listed = self._listed_tracks.get((user.user_id, provider, key))
+            if not listed:
+                continue
+            if not editing:
+                found[key] = listed
+            elif accessible() and track_status(self.mass, listed) != "detected":
+                # Only an explicit write can fetch a single non-library recording.
+                track = await music.tracks.get_provider_item(
+                    key, provider, allow_fallback=False, strict_provider_instance=True
+                )
+                if (
+                    track.item_id == key
+                    and track.provider in (provider, source.domain)
+                    and any(
+                        m.provider_instance == provider and m.item_id == key
+                        for m in track.provider_mappings
+                    )
+                ):
+                    found[key] = replace(track, provider=provider)
+        return found if accessible() else {}
+
+    async def _refresh_marked_queues(
+        self, changed: set[str], enabled: bool, queue_id: str | None = None
+    ) -> None:
+        """Propagate either kind of mark using the same per-player guard checks."""
+        # Never hold one speaker lock while waiting on another. Re-evaluate
+        # current and buffered items after locking, including concurrent undos.
+        for other_id, other in list(self._queue_data.items()):
+            if other_id == queue_id or not self._affected_by_mark(other, changed, enabled):
+                continue
+            async with self.mass.players.get_group_and_player_lock(other_id):
+                if self._queue_data.get(other_id) is other and self._affected_by_mark(
+                    other, changed, enabled
+                ):
+                    await self._refresh_explicit_mark(other, changed, enabled)
 
     def _update_explicit_status(self, queue: PlayerQueue) -> None:
         """Expose only the current rating, including when Family Mode is off."""

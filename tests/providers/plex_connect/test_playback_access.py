@@ -764,6 +764,80 @@ async def test_pms_user_fields_require_exact_private_owner(home: Any, body: byte
     assert len(home.calls) == 3
 
 
+async def test_followup_probe_is_not_authorization(
+    home: Any, aiohttp_server: Any, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Check independent cookie and connection signals over real Companion HTTP."""
+    caplog.set_level(logging.INFO, logger="music_assistant.providers.plex_connect.server")
+    server = await aiohttp_server(home.remote.app, access_log=None)
+    poll = server.make_url("/player/timeline/poll")
+    start = server.make_url("/player/playback/playMedia")
+    params = {"key": KEY, "machineIdentifier": "home", "token": "10", "containerKey": QUEUE}
+    home.ctrl.mass.players.get_player.return_value.group_volume = 40
+    async with ClientSession() as client, ClientSession() as other:
+        with patch.object(PlayQueue, "get", return_value=_queue(_item(1))):
+            async with client.get(start, params=params) as result:
+                assert result.status == 200
+                [cookie] = result.cookies.values()
+                assert cookie["path"] == "/player/"
+                assert cookie["max-age"] == "120"
+                assert cookie["httponly"]
+                assert cookie["samesite"] == "Strict"
+                await result.read()
+        home.data.queue.current_index = 0
+        home.data.queue.current_item = home.data.items[0]
+        headers = {"Cookie": f"{cookie.key}={cookie.value}", "Authorization": "private-marker"}
+        for _ in range(2):
+            async with client.get(poll, headers=headers) as result:
+                assert result.status == 200
+                assert KEY not in await result.text()
+                assert "playQueueID=" not in await result.text()
+        async with client.get(server.make_url("/player/playback/pause"), headers=headers) as result:
+            assert result.status == 403
+        async with other.get(poll, headers=headers) as result:
+            assert KEY not in await result.text()
+        async with other.get(poll, params={"token": "10"}) as result:
+            assert KEY in await result.text()
+    assert [m for m in caplog.messages if m.startswith("Plex follow-up:")] == [
+        "Plex follow-up: command=poll cookie_returned=True same_connection=True "
+        "authorization_header=True",
+        "Plex follow-up: command=pause cookie_returned=True same_connection=True "
+        "authorization_header=True",
+        "Plex follow-up: command=poll cookie_returned=True same_connection=False "
+        "authorization_header=True",
+        "Plex follow-up: command=poll cookie_returned=False same_connection=False "
+        "authorization_header=False",
+    ]
+    assert cookie.value not in caplog.text
+    assert "private-marker" not in caplog.text
+
+
+async def test_followup_probe_is_temporary_and_scoped(
+    home: Any, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Rotate only on successful handoff and stop sampling on expiry or shutdown."""
+    caplog.set_level(logging.INFO, logger="music_assistant.providers.plex_connect.server")
+    assert not (await home.send(None)).cookies
+    with patch("music_assistant.providers.plex_connect.server.time") as clock:
+        clock.monotonic.return_value = 0
+        [first] = (await home.send()).cookies.values()
+        headers = {"Cookie": f"{first.key}={first.value}"}
+        assert not (await home.send("invalid")).cookies
+        assert (await home.send(None, "stop", headers)).status == 403
+        [second] = (await home.send("20")).cookies.values()
+        assert second.value != first.value
+        assert (await home.send(None, "stop", headers)).status == 403
+        clock.monotonic.return_value = 120
+        assert (await home.send(None, "pause", headers)).status == 403
+        assert (await home.send()).cookies
+        await home.remote.stop()
+        assert (await home.send(None, "play", headers)).status == 403
+    lines = [m for m in caplog.messages if m.startswith("Plex follow-up:")]
+    assert len(lines) == 2
+    assert "command=stop cookie_returned=True" in lines[0]
+    assert "command=stop cookie_returned=False" in lines[1]
+
+
 async def test_identity_diagnostics_limit_logs_without_skipping_verification(
     home: Any, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -843,11 +917,16 @@ async def test_server_key_and_section_must_match(home: Any) -> None:
     assert not home.data.items
 
 
-async def test_shared_anonymous_play_stays_in_its_section(home: Any) -> None:
+async def test_shared_anonymous_play_stays_in_its_section(
+    home: Any, caplog: pytest.LogCaptureFixture
+) -> None:
     """The shared provider's server account cannot open its other private sections."""
+    caplog.set_level(logging.INFO, logger="music_assistant.providers.plex_connect.server")
     home.records["plex--ordinary"].sharing = ProviderSharing.EVERYONE
     set_music_source_access(home.ctrl.mass, home.records)
-    assert (await home.send(None)).status == 200
+    response = await home.send(None)
+    assert response.status == 200
+    assert not response.cookies
     assert home.data.userid is None
     home.sources[0]._plex_server.fetchItem.return_value = _item(2)
     assert (await home.send(None)).status == 403

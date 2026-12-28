@@ -6,8 +6,11 @@ import asyncio
 import logging
 import platform
 import re
+import secrets
 import time
+import weakref
 from collections.abc import Awaitable, Callable
+from contextlib import suppress
 from functools import partial
 from typing import TYPE_CHECKING, Any
 
@@ -35,6 +38,7 @@ if TYPE_CHECKING:
     from music_assistant.providers.plex import PlexProvider
 
 LOGGER = logging.getLogger(__name__)
+_PROBE_SECONDS = 120
 type Handler = Callable[[web.Request], Awaitable[web.Response]]
 
 
@@ -207,6 +211,12 @@ class PlexRemoteControlServer(QueueCommandsMixin, PlaybackMixin, QueueSyncMixin,
         self._command_lock = asyncio.Lock()
         self._identity_log_times: dict[tuple[str, bool, str], float] = {}
         self._identity_logs_left = 32
+        self._probe_name = f"ma_plex_probe_{port}"
+        self._probe_value: str | None = None
+        self._probe_transport: weakref.ReferenceType[asyncio.Transport] | None = None
+        self._probe_expiry = 0.0
+        self._probe_seen: set[tuple[str, bool, bool | None, bool]] = set()
+        self._probe_logs_left = 24
 
         self._setup_routes()
 
@@ -288,6 +298,7 @@ class PlexRemoteControlServer(QueueCommandsMixin, PlaybackMixin, QueueSyncMixin,
             return web.Response(status=400)
         viewer = None
         if self._binding and self._binding.userid and self._ma_player_id:
+            self._log_followup(request, "poll")
             try:
                 with user_auth_context(None):
                     candidate, _ = await self._authorize(self._ma_player_id, request, "poll")
@@ -361,6 +372,62 @@ class PlexRemoteControlServer(QueueCommandsMixin, PlaybackMixin, QueueSyncMixin,
             text=xml, content_type="text/xml", headers={"Access-Control-Allow-Origin": "*"}
         )
 
+    def _clear_probe(self) -> None:
+        """Forget the temporary Companion diagnostic for the last handoff."""
+        self._probe_value = None
+        self._probe_transport = None
+        self._probe_seen.clear()
+
+    def _start_probe(self, request: web.Request, response: web.Response) -> None:
+        """Test cookie round trips without storing a request or granting access."""
+        self._clear_probe()
+        if not (
+            self._binding
+            and self._binding.userid
+            and self._probe_logs_left
+            and LOGGER.isEnabledFor(logging.INFO)
+        ):
+            return
+        self._probe_value = secrets.token_hex(16)
+        self._probe_expiry = time.monotonic() + _PROBE_SECONDS
+        if (transport := request.transport) is not None:
+            with suppress(TypeError):  # Some transports do not support weak references.
+                self._probe_transport = weakref.ref(transport)
+        response.set_cookie(
+            self._probe_name,
+            self._probe_value,
+            path="/player/",
+            max_age=_PROBE_SECONDS,
+            httponly=True,
+            samesite="Strict",
+        )
+
+    def _log_followup(self, request: web.Request, command: str) -> None:
+        """Sample only route constants and presence flags, never controller data."""
+        if self._probe_value is None:
+            return
+        if time.monotonic() >= self._probe_expiry:
+            self._clear_probe()
+            return
+        returned = request.cookies.get(self._probe_name) == self._probe_value
+        same_connection = (
+            request.transport is not None and self._probe_transport() is request.transport
+            if self._probe_transport is not None
+            else None
+        )
+        flags = (command, returned, same_connection, "Authorization" in request.headers)
+        if flags in self._probe_seen:
+            return
+        self._probe_seen.add(flags)
+        LOGGER.info(
+            "Plex follow-up: command=%s cookie_returned=%s same_connection=%s "
+            "authorization_header=%s",
+            *flags,
+        )
+        self._probe_logs_left -= 1
+        if not self._probe_logs_left:
+            self._clear_probe()
+
     async def _authorize(
         self, player_id: str, request: web.Request, command: str
     ) -> tuple[PlaybackBinding, User | None]:
@@ -404,6 +471,8 @@ class PlexRemoteControlServer(QueueCommandsMixin, PlaybackMixin, QueueSyncMixin,
             ):
                 return web.Response(status=404)
             async with self._command_lock:
+                if not starts:
+                    self._log_followup(request, command)
                 try:
                     with user_auth_context(None):
                         binding, user = await self._authorize(player_id, request, command)
@@ -415,7 +484,10 @@ class PlexRemoteControlServer(QueueCommandsMixin, PlaybackMixin, QueueSyncMixin,
                                     self._require_account(binding)
                                     await binding.check_owner(player_id)
                                     self._check_snapshot(player_id)
-                                return await self._apply_command(handler, request, binding)
+                                response = await self._apply_command(handler, request, binding)
+                                if starts and response.status == 200:
+                                    self._start_probe(request, response)
+                                return response
                 except (InsufficientPermissions, BadRequest) as err:
                     # PlexAPI folds 429 and even upstream 5xx responses into BadRequest.
                     # Only inspect the status prefix: the rest can contain credentials.
@@ -642,6 +714,7 @@ class PlexRemoteControlServer(QueueCommandsMixin, PlaybackMixin, QueueSyncMixin,
                 await runner.cleanup()
             async with self._queue_sync_lock:
                 self._binding = None
+                self._clear_probe()
                 self._bound_item_ids = ()
                 self._set_reporters(())
                 self.play_queue_id = None

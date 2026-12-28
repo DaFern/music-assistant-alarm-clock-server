@@ -475,7 +475,7 @@ async def test_mark_retires_buffered_copy_on_another_guarded_player() -> None:
 
 
 @pytest.mark.parametrize("metadata", [{"explicit": True}, {"lyrics": "shit"}])
-async def test_detected_explicit_is_read_only(metadata: dict[str, Any]) -> None:
+async def test_manual_undo_cannot_override_detection(metadata: dict[str, Any]) -> None:
     """A manual edit cannot clear evidence captured before metadata stripping."""
     ctrl = _controller(_track("first", **metadata))
     item = ctrl.get("car").current_item
@@ -483,3 +483,121 @@ async def test_detected_explicit_is_read_only(metadata: dict[str, Any]) -> None:
     with pytest.raises(InvalidDataError):
         await ctrl.mark_explicit("car", item.queue_item_id, False)
     ctrl.mass.config.set.assert_not_called()
+
+
+@pytest.mark.parametrize("reason", ["explicit", "lyrics", "lrc_lyrics", "title", "version"])
+async def test_clean_override_survives_restart_and_restores_guard(reason: str) -> None:
+    """One decision covers the list, slim queue, future evidence and automatic pools."""
+    row = _library_track("10", "42")
+    if reason == "title":
+        row.name = "Explicit edit"
+    elif reason == "version":
+        row.version = "Explicit"
+    else:
+        setattr(row.metadata, reason, True if reason == "explicit" else "[00:01] shit")
+    ctrl = _controller(row, _library_track("11", "43"))
+    data = ctrl._queue_data["car"]
+    queue = data.queue
+    queue.extra_attributes[FAMILY_MODE] = True
+    ctrl.mass.music.tracks.get_library_items_by_query = AsyncMock(return_value=[row])
+    user = User(user_id="editor", username="editor", role=UserRole.USER)
+    with user_auth_context(user):
+        rating = (await ctrl.track_ratings("library", ["10"]))["10"]
+        assert rating["status"] == "detected"
+        await ctrl.mark_track_explicit("library", "10", rating["revision"], False, clean=True)
+        assert (await ctrl.track_ratings("library", ["10"]))["10"]["status"] == "clean"
+        assert not blocked_item(ctrl.mass, queue, queue.current_item)
+        ctrl._handle_stop.assert_not_awaited()
+        with pytest.raises(InvalidDataError):
+            await ctrl.mark_track_explicit("library", "10", rating["revision"], True)
+        with pytest.raises(InvalidDataError):
+            await ctrl.mark_track_explicit("library", "10", rating["revision"], False, clean=True)
+    ctrl.mass.config.set.assert_called_once()
+    key, stored = ctrl.mass.config.set.call_args.args
+    assert ctrl.mass.config.set.call_args.kwargs["immediate"]
+    restarted = _controller()
+    restarted.mass.config.set(key, json.loads(json.dumps(stored)))
+    restored = PlayerQueueData.from_cache(data.to_cache(), data.items_to_cache())
+    restarted._queue_data["car"] = restored
+    queue = restored.queue
+    queue.current_item = restored.items[0]
+    queue.state = PlaybackState.PLAYING
+    assert explicit_status(restarted.mass, queue.current_item) == "clean"
+    refreshed = _library_track("99", "42", explicit=True, lyrics="shit")
+    different = _library_track("10", "43", explicit=True)
+    different.name = refreshed.name
+    assert await family_candidates(restarted.mass, queue, [refreshed, different]) == [refreshed]
+    with user_auth_context(user):
+        await restarted.mark_explicit("car", queue.current_item.queue_item_id, True, clean=False)
+    assert restarted.mass.config.get(key) == {}
+    assert explicit_status(restarted.mass, queue.current_item) == "detected"
+    assert await family_candidates(restarted.mass, queue, [row]) == []
+    restarted._play_index.assert_awaited_once_with("car", restored.items[1].queue_item_id, 0, False)
+
+
+async def test_clean_override_rechecks_access_and_stale_actions() -> None:
+    """A stale, ambiguous or unauthorised clean confirmation cannot allow playback."""
+    row = _library_track("10", "42", explicit=True)
+    ctrl = _controller(row, _track("other"))
+    current_id = ctrl.get("car").current_item.queue_item_id
+    lookup = ctrl.mass.music.tracks.get_library_items_by_query = AsyncMock(return_value=[row])
+    with user_auth_context(None), pytest.raises(InsufficientPermissions):
+        await ctrl.mark_explicit("car", current_id, False, clean=True)
+    guest = User(user_id="g", username="g", role=UserRole.GUEST)
+    with user_auth_context(guest), pytest.raises(InsufficientPermissions):
+        await ctrl.mark_explicit("car", current_id, False, clean=True)
+    with user_auth_context(User(user_id="one", username="one", role=UserRole.USER)):
+        revision = (await ctrl.track_ratings("library", ["10"]))["10"]["revision"]
+        lookup.return_value = [_library_track("10", "43", explicit=True)]
+        with pytest.raises(InvalidDataError):
+            await ctrl.mark_track_explicit("library", "10", revision, False, clean=True)
+        with pytest.raises(InvalidDataError):
+            await ctrl.mark_explicit("car", "stale", False, clean=True)
+        with pytest.raises(InvalidDataError):
+            await ctrl.mark_explicit("car", current_id, True, clean=True)
+        ctrl.mass.music.is_item_playable_for_user.return_value = False
+        with pytest.raises(InvalidDataError):
+            await ctrl.mark_explicit("car", current_id, False, clean=True)
+        ctrl.mass.music.is_item_playable_for_user.return_value = True
+        ctrl.get("car").current_item.media_item.provider_mappings.clear()
+        with pytest.raises(InvalidDataError):
+            await ctrl.mark_explicit("car", current_id, False, clean=True)
+    ctrl.mass.config.set.assert_not_called()
+
+
+async def test_clean_provider_listing_and_buffered_restore() -> None:
+    """Restore cached evidence even if the provider detail has no explicit tag."""
+    row = _library_track("42", "42", explicit=True)
+    row.provider = "plex"
+    ctrl = _controller(_track("current"), row, _track("safe"))
+    car = ctrl.get("car")
+    car.extra_attributes[FAMILY_MODE] = True
+    car.state = PlaybackState.PLAYING
+    car.next_item = ctrl.get_next_item("car", 0)
+    assert car.next_item is ctrl._queue_data["car"].items[2]
+    ctrl._item_position = Mock(return_value=15)
+    home = ctrl.get("home")
+    home.current_item = build_queue_item("home", row, userid=None)
+    home.current_index = 0
+    ctrl._queue_data["home"].items = [home.current_item]
+    music = ctrl.mass.music
+    music.get_visible_provider.return_value = Mock(type=ProviderType.MUSIC, domain="plex")
+    music.tracks.get_library_items_by_prov_id = AsyncMock(return_value=[])
+    detail = _library_track("42", "42")
+    detail.provider = "plex"
+    music.tracks.get_provider_item = AsyncMock(return_value=detail)
+    with user_auth_context(User(user_id="one", username="one", role=UserRole.USER)):
+        ctrl.remember_rating_page([row])
+        rating = (await ctrl.track_ratings("plex-a", ["42"]))["42"]
+        assert rating["status"] == "detected"
+        await ctrl.mark_track_explicit("plex-a", "42", rating["revision"], False, clean=True)
+        assert explicit_status(ctrl.mass, home.current_item) == "clean"
+        assert car.next_item is ctrl._queue_data["car"].items[1]
+        assert row.metadata.explicit is True
+        assert detail.metadata.explicit is not True
+        ctrl._handle_stop.assert_not_awaited()
+        car.index_in_buffer = 1
+        await ctrl.mark_explicit("home", home.current_item.queue_item_id, True, clean=False)
+        assert (await ctrl.track_ratings("plex-a", ["42"]))["42"]["status"] == "detected"
+    ctrl._play_index.assert_awaited_once_with("car", car.current_item.queue_item_id, 15, False)
+    assert car.next_item is ctrl._queue_data["car"].items[2]

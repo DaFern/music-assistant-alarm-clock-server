@@ -626,15 +626,24 @@ refresh hint without track data. Clients refetch only their own visible rows.
 For recordings outside the library, reads reuse bounded, per-user album and
 playlist page data. Only an edit looks up the individual track on its exact source.
 
-The current track's `current_explicit` queue attribute is `detected`, `manual` or
+The current track's `current_explicit` queue attribute is `detected`, `clean`, `manual` or
 `unmarked`, independent of the switch. It is absent for non-tracks. The E button
 uses `player_queues/mark_explicit` with the expected queue item ID and desired
-state. Queue control and player access are required. Detected flags are read-only.
+state. Queue control and player access are required.
 Manual marks live in a separate server setting shared by all players. They match
 exact provider instance and track IDs, including a library recording's source
 mappings, never names. Undo removes the local mark without rewriting provider
 metadata. Guarded players recheck the mark at selection and stream time; a newly
 excluded current track skips immediately on a playing queue the caller controls.
+
+Both editing commands accept `clean: true` with `enabled: false` after the listener
+confirms **Mark as clean for everyone** on a detected recording. This requires
+library read/write and queue control, plus an accessible, stable source. The
+household override (`family_clean_overrides`) takes priority over provider, title,
+version and lyric flags in queues and automatic selections. It grants no provider
+access. `clean: false` with `enabled: true` removes the override and immediately
+rechecks original evidence, including cached flags and any previous manual mark.
+Omitting `clean` only edits manual marks, so a stale undo cannot grant an override.
 
 Non-track media must be expanded into the actual tracks, episodes or books to enqueue
 (`media_resolver.py`). Each source type (artist, album, genre, playlist, podcast, podcast episode,

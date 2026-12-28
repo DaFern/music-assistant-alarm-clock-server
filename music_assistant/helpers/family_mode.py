@@ -19,6 +19,7 @@ if TYPE_CHECKING:
 FAMILY_MODE = "family_mode"
 CURRENT_EXPLICIT = "current_explicit"
 _MARKS = "family_explicit_marks"
+_CLEAN = "family_clean_overrides"
 _FLAGGED = "family_mode_flagged"
 _PROFANITY = re.compile(
     r"(?<![^\W_])(?:"
@@ -69,10 +70,12 @@ def remember_track_flags(item: QueueItem) -> bool:
     return False
 
 
-def _track_keys(track: Track, *, include_legacy: bool = False) -> set[str]:
+def _track_keys(
+    track: Track, *, include_legacy: bool = False, stable_only: bool = False
+) -> set[str]:
     """Match a library recording and its exact source copies, never a title or artist."""
     identities = {(track.provider, track.item_id)}
-    if track.provider == "library" and track.provider_mappings:
+    if track.provider == "library" and (track.provider_mappings or stable_only):
         # Library row numbers can be reused after a rescan. Keep stable source IDs instead.
         identities = {(m.provider_instance, m.item_id) for m in track.provider_mappings}
     elif track.provider != "library":
@@ -86,36 +89,54 @@ def _track_keys(track: Track, *, include_legacy: bool = False) -> set[str]:
         }
         if len(sources) == 1:
             identities = identities | sources if include_legacy else sources
+        elif stable_only and not any(
+            (m.provider_instance, m.item_id) in identities for m in track.provider_mappings
+        ):
+            return set()
     return {
         hashlib.sha256(f"{len(provider)}:{provider}{item_id}".encode()).hexdigest()
         for provider, item_id in identities
     }
 
 
-def _marks(mass: MusicAssistant) -> dict[str, list[str]]:
+def _marks(mass: MusicAssistant, setting: str = _MARKS) -> dict[str, list[str]]:
     """Read the local household marks, independent of metadata and queue caches."""
-    marks = mass.config.get(_MARKS)
+    marks = mass.config.get(setting)
     return marks if isinstance(marks, dict) else {}
 
 
-def _marked(track: Track, marks: dict[str, list[str]]) -> bool:
-    return bool(marks) and any(key in marks for key in _track_keys(track, include_legacy=True))
+def _rating(
+    track: Track,
+    marks: dict[str, list[str]],
+    clean: dict[str, list[str]],
+    *,
+    remembered: bool = False,
+) -> str:
+    """Apply clean decisions before all automatic evidence, including slim queue flags."""
+    if clean and any(key in clean for key in _track_keys(track, stable_only=True)):
+        return "clean"
+    if remembered or flagged_track(track):
+        return "detected"
+    if marks and any(key in marks for key in _track_keys(track, include_legacy=True)):
+        return "manual"
+    return "unmarked"
 
 
 def explicit_status(mass: MusicAssistant, item: QueueItem | None) -> str | None:
-    """Only a manual mark is reversible; detection always takes precedence."""
+    """Keep original evidence intact so restoring detection works even from cache."""
     if item is None or not isinstance(item.media_item, Track):
         return None
-    if item.extra_attributes.get(_FLAGGED) is True:
-        return "detected"
-    return track_status(mass, item.media_item)
+    return _rating(
+        item.media_item,
+        _marks(mass),
+        _marks(mass, _CLEAN),
+        remembered=item.extra_attributes.get(_FLAGGED) is True,
+    )
 
 
 def track_status(mass: MusicAssistant, track: Track) -> str:
     """Rate a full recording without enqueuing it or dropping its lyrics."""
-    if flagged_track(track):
-        return "detected"
-    return "manual" if _marked(track, _marks(mass)) else "unmarked"
+    return _rating(track, _marks(mass), _marks(mass, _CLEAN))
 
 
 def recording_revision(track: Track) -> str:
@@ -132,25 +153,40 @@ def matches_mark(item: QueueItem | None, changed: set[str]) -> bool:
     )
 
 
-def set_manual_mark(mass: MusicAssistant, item: QueueItem | Track, enabled: bool) -> set[str]:
+def set_manual_mark(
+    mass: MusicAssistant, item: QueueItem | Track, enabled: bool, *, clean: bool | None = None
+) -> set[str]:
     """Change a recording's local mark and return the affected source keys."""
     track = item if isinstance(item, Track) else item.media_item
     status = track_status(mass, item) if isinstance(item, Track) else explicit_status(mass, item)
-    if not isinstance(track, Track) or status == "detected":
-        raise InvalidDataError("Only manual explicit marks can be edited")
-    if (status == "manual") == enabled:
-        return set()
+    if not isinstance(track, Track):
+        raise InvalidDataError("Expected a track")
+    if clean is None:
+        # An old client undoing a manual mark must never whitelist a recording.
+        if status in ("detected", "clean"):
+            raise InvalidDataError("Explicit override action required")
+        if (status == "manual") == enabled:
+            return set()
+        setting, adding = _MARKS, enabled
+    else:
+        if enabled == clean or status != ("detected" if clean else "clean"):
+            raise InvalidDataError("Track rating changed")
+        setting, adding = _CLEAN, clean
     # Publish a new snapshot in one event-loop turn. A pool worker can still be
     # screening against the previous one, and playback checks the latest again.
-    marks = _marks(mass).copy()
-    keys = _track_keys(track, include_legacy=not enabled)
-    if enabled:
+    marks = _marks(mass, setting).copy()
+    keys = _track_keys(
+        track, include_legacy=clean is None and not enabled, stable_only=clean is not None
+    )
+    if not keys:
+        raise InvalidDataError("A stable recording source is required")
+    if adding:
         marks.update(dict.fromkeys(keys, sorted(keys)))
     else:
         keys = {alias for key in keys for alias in marks.get(key, ())}
         for alias in keys:
             marks.pop(alias, None)
-    mass.config.set(_MARKS, marks, immediate=True)
+    mass.config.set(setting, marks, immediate=True)
     return keys
 
 
@@ -166,8 +202,7 @@ async def family_candidates(
     if not tracks or not family_mode_enabled(queue):
         return tracks
     marks = _marks(mass)
+    clean = _marks(mass, _CLEAN)
     return await asyncio.to_thread(
-        lambda: [
-            track for track in tracks if not flagged_track(track) and not _marked(track, marks)
-        ]
+        lambda: [track for track in tracks if _rating(track, marks, clean) in ("unmarked", "clean")]
     )

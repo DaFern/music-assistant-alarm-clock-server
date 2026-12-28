@@ -618,6 +618,16 @@ after resolving the track. Exclusions do not delete items or mark them unavailab
 The same checks screen Autoplay and managed mix pools before selection. Live radio
 and sources outside Music Assistant's track queue are not filtered.
 
+The current track's `current_explicit` queue attribute is `detected`, `manual` or
+`unmarked`, independent of the switch. It is absent for non-tracks. The E button
+uses `player_queues/mark_explicit` with the expected queue item ID and desired
+state. Queue control and player access are required. Detected flags are read-only.
+Manual marks live in a separate server setting shared by all players. They match
+exact provider instance and track IDs, including a library recording's source
+mappings, never names. Undo removes the local mark without rewriting provider
+metadata. Guarded players recheck the mark at selection and stream time; a newly
+excluded current track skips immediately on a playing queue the caller controls.
+
 Non-track media must be expanded into the actual tracks, episodes or books to enqueue
 (`media_resolver.py`). Each source type (artist, album, genre, playlist, podcast, podcast episode,
 audiobook, audiobook collection, finite radio station, browse folder) resolves into a concrete

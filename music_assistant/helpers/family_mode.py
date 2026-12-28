@@ -3,17 +3,22 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import re
 from typing import TYPE_CHECKING
 
-from music_assistant_models.errors import MediaNotFoundError
+from music_assistant_models.errors import InvalidDataError, MediaNotFoundError
 from music_assistant_models.media_items import Track
 
 if TYPE_CHECKING:
     from music_assistant_models.player_queue import PlayerQueue
     from music_assistant_models.queue_item import QueueItem
 
+    from music_assistant import MusicAssistant
+
 FAMILY_MODE = "family_mode"
+CURRENT_EXPLICIT = "current_explicit"
+_MARKS = "family_explicit_marks"
 _FLAGGED = "family_mode_flagged"
 _PROFANITY = re.compile(
     r"(?<![^\W_])(?:"
@@ -64,17 +69,81 @@ def remember_track_flags(item: QueueItem) -> bool:
     return False
 
 
-def blocked_item(queue: PlayerQueue, item: QueueItem) -> bool:
-    """Check both listing evidence and the actual track selected for playback."""
-    return (
-        family_mode_enabled(queue)
+def _track_keys(track: Track) -> set[str]:
+    """Match a library recording and its exact source copies, never a title or artist."""
+    identities = {(track.provider, track.item_id)}
+    if track.provider == "library" and track.provider_mappings:
+        # Library row numbers can be reused after a rescan. Keep stable source IDs instead.
+        identities = {(m.provider_instance, m.item_id) for m in track.provider_mappings}
+    return {
+        hashlib.sha256(f"{len(provider)}:{provider}{item_id}".encode()).hexdigest()
+        for provider, item_id in identities
+    }
+
+
+def _marks(mass: MusicAssistant) -> dict[str, list[str]]:
+    """Read the local household marks, independent of metadata and queue caches."""
+    marks = mass.config.get(_MARKS)
+    return marks if isinstance(marks, dict) else {}
+
+
+def _marked(track: Track, marks: dict[str, list[str]]) -> bool:
+    return bool(marks) and any(key in marks for key in _track_keys(track))
+
+
+def explicit_status(mass: MusicAssistant, item: QueueItem | None) -> str | None:
+    """Only a manual mark is reversible; detection always takes precedence."""
+    if item is None or not isinstance(item.media_item, Track):
+        return None
+    if item.extra_attributes.get(_FLAGGED) is True or flagged_track(item.media_item):
+        return "detected"
+    return "manual" if _marked(item.media_item, _marks(mass)) else "unmarked"
+
+
+def matches_mark(item: QueueItem | None, changed: set[str]) -> bool:
+    """Check whether an item belongs to a changed recording."""
+    return bool(
+        item
         and isinstance(item.media_item, Track)
-        and (item.extra_attributes.get(_FLAGGED) is True or flagged_track(item.media_item))
+        and not _track_keys(item.media_item).isdisjoint(changed)
     )
 
 
-async def family_candidates(queue: PlayerQueue, tracks: list[Track]) -> list[Track]:
+def set_manual_mark(mass: MusicAssistant, item: QueueItem, enabled: bool) -> set[str]:
+    """Change a recording's local mark and return the affected source keys."""
+    status = explicit_status(mass, item)
+    if not isinstance(item.media_item, Track) or status == "detected":
+        raise InvalidDataError("Only manual explicit marks can be edited")
+    if (status == "manual") == enabled:
+        return set()
+    # Publish a new snapshot in one event-loop turn. A pool worker can still be
+    # screening against the previous one, and playback checks the latest again.
+    marks = _marks(mass).copy()
+    keys = _track_keys(item.media_item)
+    if enabled:
+        marks.update(dict.fromkeys(keys, sorted(keys)))
+    else:
+        keys = {alias for key in keys for alias in marks.get(key, ())}
+        for alias in keys:
+            marks.pop(alias, None)
+    mass.config.set(_MARKS, marks, immediate=True)
+    return keys
+
+
+def blocked_item(mass: MusicAssistant, queue: PlayerQueue, item: QueueItem) -> bool:
+    """Check both listing evidence and the actual track selected for playback."""
+    return family_mode_enabled(queue) and explicit_status(mass, item) in ("manual", "detected")
+
+
+async def family_candidates(
+    mass: MusicAssistant, queue: PlayerQueue, tracks: list[Track]
+) -> list[Track]:
     """Screen normal and seasonal pools before selection, off the playback loop."""
     if not tracks or not family_mode_enabled(queue):
         return tracks
-    return await asyncio.to_thread(lambda: [track for track in tracks if not flagged_track(track)])
+    marks = _marks(mass)
+    return await asyncio.to_thread(
+        lambda: [
+            track for track in tracks if not flagged_track(track) and not _marked(track, marks)
+        ]
+    )

@@ -123,10 +123,14 @@ from music_assistant.controllers.webserver.helpers.auth_middleware import (
 from music_assistant.helpers.api import api_command
 from music_assistant.helpers.config_entries import PLAYBACK_TARGET_TYPES
 from music_assistant.helpers.family_mode import (
+    CURRENT_EXPLICIT,
     FAMILY_MODE,
     FamilyModeBlocked,
     blocked_item,
+    explicit_status,
     family_mode_enabled,
+    matches_mark,
+    set_manual_mark,
 )
 from music_assistant.helpers.one_shot_briefing import (
     MixLevels,
@@ -624,40 +628,44 @@ class PlayerQueuesController(
             if family_mode_enabled(queue) == enabled:
                 return
             queue.extra_attributes[FAMILY_MODE] = enabled
-            index = queue.current_index
+            await self._apply_family_filter(data)
+
+    @api_command(
+        "player_queues/mark_explicit",
+        required_scope=Scope.QUEUES_CONTROL,
+        allow_impersonation=True,
+    )
+    async def mark_explicit(self, queue_id: str, queue_item_id: str, enabled: bool) -> None:
+        """Mark or unmark the exact track displayed when the listener pressed E."""
+        queue_id = self._resolve_queue_id(queue_id)
+        self._check_player_permission(queue_id)
+        async with self.mass.players.get_group_and_player_lock(queue_id):
+            self._check_player_permission(queue_id)
+            if (data := self._queue_data.get(queue_id)) is None:
+                raise PlayerUnavailableError(f"Queue {queue_id} is not available")
+            queue = data.queue
             current = queue.current_item
-            queue.next_item = self.get_next_item(queue_id, index) if index is not None else None
-            self.signal_update(queue_id)
             if (
-                enabled
-                and queue.active
-                and queue.state in (PlaybackState.PLAYING, PlaybackState.PAUSED)
-                and current is not None
-                and current.media_type == MediaType.TRACK
-                and index is not None
+                not queue.active
+                or current is None
+                or current.queue_item_id != queue_item_id
+                or self.get_item(queue_id, queue.current_index) is not current
             ):
-                skip = blocked_item(queue, current)
-                # A device may already hold the next song, or mixed audio from a flow.
-                # Retire that session before it can play through the new filter.
-                if (
-                    skip
-                    or queue.flow_mode
-                    or queue.crossfade_enabled
-                    or data.next_item_id_enqueued
-                    or (queue.index_in_buffer is not None and queue.index_in_buffer != index)
+                raise InvalidDataError("The current queue item changed")
+            if not (changed := set_manual_mark(self.mass, current, enabled)):
+                return
+            await self._refresh_explicit_mark(data, changed, enabled)
+
+        # Never hold one speaker lock while waiting on another. Re-evaluate
+        # current and buffered items after locking, including concurrent undos.
+        for other_id, other in list(self._queue_data.items()):
+            if other_id == queue_id or not self._affected_by_mark(other.queue, changed, enabled):
+                continue
+            async with self.mass.players.get_group_and_player_lock(other_id):
+                if self._queue_data.get(other_id) is other and self._affected_by_mark(
+                    other.queue, changed, enabled
                 ):
-                    playing = queue.state == PlaybackState.PLAYING
-                    target = queue.next_item if skip else current
-                    position = 0 if skip else int(self._item_position(queue))
-                    await self._handle_stop(queue_id, keep_sleep_timer=target is not None)
-                    if playing and target is not None:
-                        await self._play_index(queue_id, target.queue_item_id, position, False)
-                    return
-            if enabled and queue.active and queue.state == PlaybackState.PLAYING and current:
-                self._preload_next_item(queue_id, current.queue_item_id)
-            else:
-                self.update_next_item_on_player(queue_id, force=True)
-            self.release_unneeded_audio(queue_id)
+                    await self._refresh_explicit_mark(other, changed, enabled)
 
     @api_command(
         "player_queues/shuffle",
@@ -1440,7 +1448,7 @@ class PlayerQueuesController(
             prev_index = max(current_index - 1, 0)
             if family_mode_enabled(queue):
                 items = self._queue_data[queue_id].items
-                while prev_index > 0 and blocked_item(queue, items[prev_index]):
+                while prev_index > 0 and blocked_item(self.mass, queue, items[prev_index]):
                     prev_index -= 1
         self._step_to_index(queue_id, queue, prev_index, starts_player)
 
@@ -2439,6 +2447,7 @@ class PlayerQueuesController(
             self._schedule_queue_save(queue_id)
         # always call update to calculate state etc
         self.on_player_update(player, {})
+        self._update_explicit_status(queue_data.queue)
         self.mass.signal_event(EventType.QUEUE_ADDED, object_id=queue_id, data=queue_data.queue)
 
     def on_player_update(
@@ -3003,6 +3012,7 @@ class PlayerQueuesController(
         if (queue_data := self._queue_data.get(queue_id)) is None:
             return
         queue = queue_data.queue
+        self._update_explicit_status(queue)
         # a mirrored shuffle write (streams controller) changes what smart shuffle
         # resolves to, so refresh the derived flag with every signaled update
         queue.smart_shuffle_active = self.is_smart_shuffle_active(queue)
@@ -3379,6 +3389,80 @@ class PlayerQueuesController(
         except Exception as err:  # noqa: BLE001 - a failed save must not stop the others on shutdown
             self.logger.warning("Failed to persist the queue for %s - %s", queue_id, err)
 
+    def _update_explicit_status(self, queue: PlayerQueue) -> None:
+        """Expose only the current rating, including when Family Mode is off."""
+        if status := explicit_status(self.mass, queue.current_item):
+            queue.extra_attributes[CURRENT_EXPLICIT] = status
+        else:
+            queue.extra_attributes.pop(CURRENT_EXPLICIT, None)
+
+    def _affected_by_mark(self, queue: PlayerQueue, changed: set[str], enabled: bool) -> bool:
+        """Limit updates to players showing or about to play the affected track."""
+        if matches_mark(queue.current_item, changed):
+            return True
+        if not family_mode_enabled(queue) or queue.current_index is None:
+            return False
+        if enabled:
+            return matches_mark(queue.next_item, changed)
+        return matches_mark(self.get_next_item(queue.queue_id, queue.current_index), changed)
+
+    async def _refresh_explicit_mark(
+        self, data: PlayerQueueData, changed: set[str], enabled: bool
+    ) -> None:
+        """Refresh the indicator and withdraw newly excluded audio from guarded players."""
+        queue = data.queue
+        queue_id = queue.queue_id
+        if family_mode_enabled(queue) and self._has_player_permission(queue_id):
+            if enabled and any(
+                matches_mark(item, changed) and explicit_status(self.mass, item) == "manual"
+                for item in (queue.current_item, queue.next_item)
+            ):
+                await self._apply_family_filter(data)
+                return
+            if not enabled and queue.current_index is not None:
+                queue.next_item = self.get_next_item(queue_id, queue.current_index)
+        self.signal_update(queue_id)
+
+    async def _apply_family_filter(self, data: PlayerQueueData) -> None:
+        """Apply a changed filter while holding the player lock."""
+        queue = data.queue
+        queue_id = queue.queue_id
+        enabled = family_mode_enabled(queue)
+        index = queue.current_index
+        current = queue.current_item
+        queue.next_item = self.get_next_item(queue_id, index) if index is not None else None
+        self.signal_update(queue_id)
+        if (
+            enabled
+            and queue.active
+            and queue.state in (PlaybackState.PLAYING, PlaybackState.PAUSED)
+            and current is not None
+            and current.media_type == MediaType.TRACK
+            and index is not None
+        ):
+            skip = blocked_item(self.mass, queue, current)
+            # A device may already hold the next song, or mixed audio from a flow.
+            # Retire that session before it can play through the new filter.
+            if (
+                skip
+                or queue.flow_mode
+                or queue.crossfade_enabled
+                or data.next_item_id_enqueued
+                or (queue.index_in_buffer is not None and queue.index_in_buffer != index)
+            ):
+                playing = queue.state == PlaybackState.PLAYING
+                target = queue.next_item if skip else current
+                position = 0 if skip else int(self._item_position(queue))
+                await self._handle_stop(queue_id, keep_sleep_timer=target is not None)
+                if playing and target is not None:
+                    await self._play_index(queue_id, target.queue_item_id, position, False)
+                return
+        if enabled and queue.active and queue.state == PlaybackState.PLAYING and current:
+            self._preload_next_item(queue_id, current.queue_item_id)
+        else:
+            self.update_next_item_on_player(queue_id, force=True)
+        self.release_unneeded_audio(queue_id)
+
     def _has_player_permission(self, queue_id: str) -> bool:
         """Return whether the current user may use the player of this queue."""
         return has_player_access(
@@ -3747,7 +3831,7 @@ class PlayerQueuesController(
             (queue := self.get(queue_id))
             and queue.active
             and queue.state == PlaybackState.PAUSED
-            and not (queue.current_item and blocked_item(queue, queue.current_item))
+            and not (queue.current_item and blocked_item(self.mass, queue, queue.current_item))
             and not self.has_lost_paused_stream(queue_id)
         ):
             # forward the actual play/unpause command to the player,

@@ -348,8 +348,10 @@ class ManagedPool:
             )
         if data := self.queues.queue_data_or_none(queue_id):
             for source in sources:
-                source.candidates = await family_candidates(data.queue, source.candidates)
-                source.seasonal = await family_candidates(data.queue, source.seasonal)
+                source.candidates = await family_candidates(
+                    self.mass, data.queue, source.candidates
+                )
+                source.seasonal = await family_candidates(self.mass, data.queue, source.seasonal)
         return sources, snapshot, windows
 
     async def _collect_sources(

@@ -1031,7 +1031,7 @@ class StreamsController(CoreController):
             self.mass, queue_id, session_id, player_id
         )
         queue_item = _resolve_queue_item(self.mass, request, queue_id, player)
-        if blocked_item(queue, queue_item):
+        if blocked_item(self.mass, queue, queue_item):
             raise web.HTTPNotFound(reason="Track excluded by Family Mode")
         queue_item_id = queue_item.queue_item_id
         # the sweeps over open requests read the item from here, however the URL named it
@@ -1128,7 +1128,7 @@ class StreamsController(CoreController):
         start_queue_item = self._get_flow_start_item(queue, start_queue_item_id)
         if not start_queue_item:
             raise web.HTTPNotFound(reason=f"Unknown Queue item: {start_queue_item_id}")
-        if blocked_item(queue, start_queue_item):
+        if blocked_item(self.mass, queue, start_queue_item):
             raise web.HTTPNotFound(reason="Track excluded by Family Mode")
 
         plan = await self._plan_flow_stream(request, queue, start_queue_item, player)

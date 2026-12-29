@@ -1422,6 +1422,7 @@ class SendspinBasePlayer(PlayerProtocol):
 class SendspinPlayer(SendspinBasePlayer):
     """A sendspin audio player in Music Assistant."""
 
+    is_family_tv: bool = False
     last_sent_artwork_url: str | None = None
     last_sent_artist_artwork_url: str | None = None
     _last_beat_queue_item_id: str | None = None
@@ -1815,6 +1816,10 @@ class SendspinPlayer(SendspinBasePlayer):
     async def on_config_updated(self) -> None:
         """Handle logic when the PlayerConfig is first loaded or updated."""
         await super().on_config_updated()
+        # This runs both at attach and after in-place pairing. A hello alone must
+        # never create a permanent record for an unpaired app.
+        if self.is_family_tv and self.session_only and self.player and self.api.is_paired:
+            self.mass.players.keep_player(self.player.player_id)
         await self._apply_preferred_format()
         if (reported_delay := self._own_static_delay()) is None:
             # a bridge, whose delay Music Assistant keeps, or a client that takes none
@@ -2446,14 +2451,21 @@ class SendspinPlayer(SendspinBasePlayer):
         # virtual players are server-owned anchors that follow the same
         # hidden/standalone semantics as web players, without relying on the
         # device-info heuristics above
-        is_standalone = self.is_web_player or cast(
-            "SendspinProvider", self.provider
-        ).is_virtual_player(self.protocol_id)
+        is_virtual = cast("SendspinProvider", self.provider).is_virtual_player(self.protocol_id)
+        is_standalone = self.is_web_player or is_virtual
+        # Keep built-in pairing and the client id as player id, but offer this
+        # household output for grouping unless the user explicitly hides it.
+        self.is_family_tv = (
+            not is_virtual
+            and device_info is not None
+            and device_info.manufacturer == "Music Assistant"
+            and device_info.product_name == "MA Family Android TV"
+        )
         # the migration of the split stores the same for a kept player of an older version
         # (SESSION_ONLY_DEFAULTS in controllers/config/player_split.py): keep them in line
         self._attr_expose_to_ha_by_default = not is_standalone
-        self._attr_hidden_by_default = is_standalone
-        self._attr_private = is_standalone
+        self._attr_hidden_by_default = is_standalone and not self.is_family_tv
+        self._attr_private = is_standalone and not self.is_family_tv
         self._attr_session_only = is_standalone
 
     def _on_group_changed(self, new_group: SendspinGroup) -> None:

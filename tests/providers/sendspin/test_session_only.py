@@ -88,6 +88,14 @@ def test_a_virtual_player_is_session_only() -> None:
     assert _refreshed_player("Virtual Player", "Some Plugin", virtual=True).session_only is True
 
 
+def test_virtual_player_with_tv_identity_stays_private() -> None:
+    """A server-owned anchor does not become a household speaker through its hello."""
+    virtual = _refreshed_player("MA Family Android TV", "Music Assistant", virtual=True)
+    assert virtual.hidden_by_default
+    assert virtual.private
+    assert virtual.session_only
+
+
 @pytest.mark.parametrize(
     ("product_name", "manufacturer"),
     [("ESP32 Speaker", "Espressif"), (None, None)],

@@ -15,6 +15,7 @@ from music_assistant_models.config_entries import ConfigEntry
 from music_assistant_models.enums import ConfigEntryType, EventType, IdentifierType, ProtocolRole
 
 from music_assistant.controllers.players.protocol_linking import PLAYER_ID_PREFIX
+from music_assistant.controllers.players.state_updates import GROUPING_UPDATE_DELAY
 from music_assistant.models.player import Player
 from music_assistant.providers.sendspin.constants import CONF_SENDSPIN_STATIC_DELAY
 from music_assistant.providers.sendspin.player import SendspinPlayer
@@ -72,6 +73,7 @@ def _client(
     name: str = "esp32-loud",
     mac_address: str | None = MAC,
     product_name: str = "ESP32 Speaker",
+    manufacturer: str = "Espressif",
 ) -> SendspinPlayer:
     """
     Connect a client and return the Sendspin protocol the provider creates for it.
@@ -81,6 +83,7 @@ def _client(
     :param name: The name it reports.
     :param mac_address: The MAC address it reports in its hello.
     :param product_name: The product it reports.
+    :param manufacturer: The manufacturer it reports.
     """
     hello = ClientHelloPayload(
         client_id=client_id,
@@ -88,7 +91,7 @@ def _client(
         version=1,
         supported_roles=["player@v1"],
         device_info=SendspinDeviceInfo(
-            product_name=product_name, manufacturer="Espressif", mac_address=mac_address
+            product_name=product_name, manufacturer=manufacturer, mac_address=mac_address
         ),
     )
     client = MagicMock(
@@ -98,12 +101,17 @@ def _client(
         negotiated_role_ids=["player@v1"],
         active_roles=[object()],
         connection_security=SimpleNamespace(psk_category=PskCategory.LONG_TERM),
+        is_paired=True,
         is_connected=True,
     )
     client.roles_by_family.return_value = []
     cast("Any", provider).clients[client_id] = client
     protocol = SendspinPlayer(cast("SendspinProvider", provider), client_id, initial_hello=hello)
-    protocol._attr_role = cast("SendspinProvider", provider)._device_role(protocol)
+    protocol._attr_role = (
+        ProtocolRole.NATIVE
+        if protocol.session_only
+        else cast("SendspinProvider", provider)._device_role(protocol)
+    )
     return protocol
 
 
@@ -270,6 +278,104 @@ async def test_a_web_player_is_its_own_player_with_nothing_stored(scenario: Scen
         "web-3f2a9c"
     ]
     assert await scenario.stored_config_mentioning("web-3f2a9c") == []
+
+
+def _television(sendspin: FakePlayerProvider) -> SendspinPlayer:
+    """Connect the built-in player on MA Family for Android TV."""
+    return _client(
+        sendspin,
+        KEY_CLIENT_ID,
+        mac_address=None,
+        product_name="MA Family Android TV",
+        manufacturer="Music Assistant",
+    )
+
+
+async def test_family_tv_keeps_its_id_and_respects_hide_after_reconnect(scenario: Scenario) -> None:
+    """A paired TV stays listed when away and an explicit hide survives its return."""
+    sendspin = await _sendspin(scenario)
+    tv = _television(sendspin)
+    player = await _register(scenario, tv)
+    assert tv.is_web_player
+    assert player.player_id == KEY_CLIENT_ID
+    assert not player.hide_in_ui
+    assert not player.private
+    assert not player.expose_to_ha
+    speaker = await _register(scenario, _client(sendspin, MAC_CLIENT_ID))
+    await scenario.advance(GROUPING_UPDATE_DELAY)
+    assert speaker.player_id in player.can_group_with
+    assert player.player_id in speaker.can_group_with
+    await _unregister(scenario, tv)
+    assert scenario.mass.players.get_player(KEY_CLIENT_ID) is player
+    assert not player.available
+    assert not player.hide_in_ui
+
+    again = _television(sendspin)
+    assert await _register(scenario, again) is player
+    await scenario.configure_player(KEY_CLIENT_ID, hide_in_ui=True)
+    await _unregister(scenario, again)
+    assert (await _register(scenario, _television(sendspin))).hide_in_ui
+
+
+async def test_family_tv_upgrade_keeps_existing_settings(scenario: Scenario) -> None:
+    """A saved player from the old app takes the TV defaults without losing its settings."""
+    sendspin = await _sendspin(scenario)
+    original = _client(
+        sendspin,
+        KEY_CLIENT_ID,
+        mac_address=None,
+        product_name="Mobile Application",
+        manufacturer="Music Assistant",
+    )
+    player = await _register(scenario, original)
+    assert player.hide_in_ui
+    await scenario.configure_player(KEY_CLIENT_ID, name="Lounge")
+    await _unregister(scenario, original)
+    upgraded = await _register(scenario, _television(sendspin))
+    assert upgraded is player
+    assert upgraded.name == "Lounge"
+    assert not upgraded.hide_in_ui
+    assert not upgraded.private
+
+
+async def test_family_tv_is_kept_only_after_pairing(scenario: Scenario) -> None:
+    """An unpaired hello is transient; pairing can finish after the first attach."""
+    sendspin = await _sendspin(scenario)
+    tv = _television(sendspin)
+    client = cast("Any", tv.api)
+    client.is_paired = False
+    client.connection_security.psk_category = PskCategory.SENTINEL
+    await _register(scenario, tv)
+    assert await scenario.stored_config_mentioning(KEY_CLIENT_ID) == []
+    client.is_paired = True
+    client.connection_security.psk_category = PskCategory.LONG_TERM
+    cast("Any", sendspin)._held_elsewhere = set()
+    await SendspinProvider._refresh_player(cast("SendspinProvider", sendspin), KEY_CLIENT_ID)
+    await _unregister(scenario, tv)
+    await scenario.restart()
+    restored = scenario.mass.players.get_player(KEY_CLIENT_ID)
+    assert restored is not None
+    assert not restored.available
+    assert not restored.hide_in_ui
+    assert not restored.private
+
+
+async def test_mobile_application_stays_private_and_transient(scenario: Scenario) -> None:
+    """The phone remains a private app even when paired and named like a TV."""
+    sendspin = await _sendspin(scenario)
+    mobile = _client(
+        sendspin,
+        KEY_CLIENT_ID,
+        name="MA Family Android TV",
+        mac_address=None,
+        product_name="Mobile Application",
+        manufacturer="Music Assistant",
+    )
+    player = await _register(scenario, mobile)
+    assert player.hide_in_ui
+    assert player.private
+    await _unregister(scenario, mobile)
+    assert scenario.mass.players.get_player(KEY_CLIENT_ID) is None
 
 
 async def test_a_setting_of_a_new_device_is_kept_on_its_protocol(scenario: Scenario) -> None:

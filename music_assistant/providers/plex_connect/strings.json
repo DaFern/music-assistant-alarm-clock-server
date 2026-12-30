@@ -25,6 +25,13 @@
         "cloud": "Cloud"
       }
     },
+    "trusted_speaker_warning": {
+      "label": "Privacy warning: If enabled, anyone who can reach this Companion receiver can see the current title, Plex server and track identifiers, progress and playback state, even for private music. They can pause, resume, stop, seek and skip through the existing queue. This does not authenticate listeners or restrict access to your local network."
+    },
+    "trusted_speaker": {
+      "label": "Trusted speaker — allow shared playback controls",
+      "description": "I accept this exposure for this speaker. Save, then start playback from Plexamp on this ungrouped speaker. New music and queue edits still require authorization. Switch off and save to withdraw access immediately."
+    },
     "port": {
       "label": "Network Port",
       "description": "TCP port this player is advertised and reachable on in Plex apps. Leave empty to auto-assign a free port and remember it for this instance."
@@ -88,6 +95,7 @@
     }
   },
   "errors": {
+    "disable_sharing_required": "Turn off shared playback controls in this plugin's settings before changing the player or Plex music source.",
     "plextv_unlink_required": "Unlink from plex.tv in this plugin's settings before changing the player or Plex music source."
   },
   "manifest": {

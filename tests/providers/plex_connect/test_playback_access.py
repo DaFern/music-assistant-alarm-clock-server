@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from typing import Any
@@ -16,18 +17,27 @@ from aiohttp import ClientSession, web
 from aiohttp.test_utils import make_mocked_request
 from music_assistant_models.auth import User, UserRole
 from music_assistant_models.config_entries import ProviderAccess
-from music_assistant_models.enums import ProviderSharing, QueueOption
+from music_assistant_models.enums import (
+    EventType,
+    PlaybackState,
+    PlayerType,
+    ProviderSharing,
+    QueueOption,
+)
 from music_assistant_models.errors import MediaNotFoundError
+from music_assistant_models.streamdetails import StreamDetails
 from plexapi.exceptions import BadRequest, NotFound, Unauthorized
 from plexapi.playqueue import PlayQueue
 
+from music_assistant.controllers.webserver.auth import AuthenticationManager
 from music_assistant.controllers.webserver.helpers.auth_middleware import (
     get_current_user,
     user_auth_context,
 )
+from music_assistant.helpers.family_mode import FAMILY_MODE
 from music_assistant.providers.plex.helpers import LIBRARY_TYPE_MUSIC
 from music_assistant.providers.plex.playback_reporter import PlexPlaybackReporter
-from music_assistant.providers.plex_connect import access
+from music_assistant.providers.plex_connect import PlexConnectProvider, access
 from music_assistant.providers.plex_connect.server import PlexRemoteControlServer
 from tests.common import set_music_source_access
 from tests.controllers.player_queues.test_play_media_access import _controller, _track
@@ -246,6 +256,567 @@ async def home(
         if request.param == "queue404":
             http.controls = [404, 404]
     return result
+
+
+def _playing(home: Any) -> None:
+    """Supply the device state normally reported after a successful handoff."""
+    home.remote.player.configure_mock(
+        available=True,
+        enabled=True,
+        private=False,
+        hide_in_ui=False,
+        session_only=False,
+        synced_to=None,
+        active_group=None,
+        static_group_members=[],
+        group_members=[],
+        active_source="q1",
+        group_volume=40,
+        playback_state=PlaybackState.PLAYING,
+    )
+    home.data.session_id = home.data.items[0].queue_item_id
+    queue = home.data.queue
+    queue.current_index = 0
+    queue.current_item = item = home.data.items[0]
+    queue.state = PlaybackState.PLAYING
+    queue.elapsed_time_last_updated = time.time()
+    item.streamdetails = _playing_details(home, item, 0)
+
+
+def _playing_details(home: Any, item: Any, position: int) -> StreamDetails:
+    """Match the Plex provider's stream and its already-loaded PMS track."""
+    track = item.media_item
+    source = home.ctrl.mass.get_provider(track.provider)
+    return StreamDetails(
+        provider=track.provider,
+        item_id=track.item_id,
+        data=_item(source._plex_library.key, int(track.item_id.rsplit("/", 1)[1])),
+        audio_format=Mock(),
+        allow_seek=True,
+        seek_position=position,
+    )
+
+
+@pytest.fixture
+async def shared(home: Any) -> Any:
+    """Start an authenticated three-track queue spanning two allowed Plex sections."""
+    home.remote.sharing_enabled = lambda target: target == "q1"
+    home.ctrl.play_index.side_effect = lambda *_args: _playing(home)
+    with patch.object(PlayQueue, "get", return_value=_queue(_item(1), _item(2, 44), _item(1, 45))):
+        assert (await home.send(containerKey=QUEUE)).status == 200
+        await asyncio.gather(*home.pending)
+    assert len(home.data.items) == 3
+    home.ctrl.pause = AsyncMock()
+    home.ctrl.stop = AsyncMock()
+    home.ctrl.mass.players.play_media = AsyncMock()
+
+    async def prepare(item: Any, **_kwargs: Any) -> Any:
+        assert get_current_user() is None
+        item.streamdetails.buffer = Mock(has_error=False, clear=AsyncMock())
+        return item.streamdetails.buffer
+
+    home.ctrl.mass.streams.audio.get_audio_buffer = AsyncMock(side_effect=prepare)
+    home.ctrl.player_media_from_queue_item = AsyncMock()
+    home.ctrl.resume = AsyncMock()
+    home.ctrl._load_start_item = AsyncMock(side_effect=AssertionError("must not advance"))
+    home.remote.player.resolve_output_protocol.return_value.play = AsyncMock()
+
+    async def load(item: Any, **kwargs: Any) -> None:
+        assert get_current_user() is None
+        assert not kwargs.get("is_start")
+        assert kwargs["exact_source"] == (item.media_item.provider, item.media_item.item_id)
+        item.streamdetails = _playing_details(home, item, kwargs["seek_position"])
+
+    home.ctrl._load_item = AsyncMock(side_effect=load)
+    return home
+
+
+async def _poll(home: Any, query: str = "commandID=12", headers: Any = None) -> str:
+    request = make_mocked_request("GET", f"/player/timeline/poll?{query}", headers=headers or {})
+    response = await home.remote.handle_poll(request)
+    assert response.status == 200
+    return str(response.text)
+
+
+async def test_shared_poll_is_minimal_and_local(
+    shared: Any, aiohttp_server: Any, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A new connection gets only the current track; callbacks and strict listeners do not."""
+    caplog.set_level(logging.DEBUG, logger="music_assistant.providers.plex_connect.server")
+    shared.data.items[0].media_item.name = "Private <A&B>"
+    server = await aiohttp_server(shared.remote.app, access_log=None)
+    async with ClientSession() as client:
+        async with client.get(
+            server.make_url("/player/timeline/poll?commandID=7&wait=1&includeMetadata=1")
+        ) as result:
+            assert result.status == 200
+            assert result.headers["Cache-Control"] == "no-store"
+            xml = await result.text()
+        async with client.get(server.make_url("/player/playback/pause?commandID=8")) as result:
+            assert result.status == 200
+    assert 'commandID="7"' in xml
+    assert 'ratingKey="43"' in xml
+    assert 'title="Private &lt;A&amp;B&gt;"' in xml
+    assert 'duration="180000"' in xml
+    assert 'state="playing"' in xml
+    assert "skipNext" in xml
+    assert "skipPrevious" not in xml
+    for text in (
+        "private-",
+        "plex--",
+        "adult",
+        "configured.invalid",
+        "/library/",
+        "playQueue",
+        'ratingKey="44"',
+    ):
+        assert text not in xml
+    assert "opted-in shared control" in caplog.text
+    assert "Private <A&B>" not in caplog.text
+    assert "ratingKey" not in await shared.remote._build_timeline_xml()
+    shared.remote.sharing_enabled = lambda _: False
+    assert "ratingKey" not in await _poll(shared)
+    assert (await shared.send(None, "pause", commandID="9")).status == 403
+    shared.ctrl.pause.assert_awaited_once_with("q1")
+    assert KEY in await _poll(shared, "token=10")
+
+
+async def test_shared_transport_retains_owner_and_exact_item(shared: Any) -> None:
+    """Use real queue seek/skip dispatch without resolving media as the owner."""
+    ctrl = shared.ctrl
+    queue = shared.data.queue
+    with user_auth_context(shared.users["other"]):
+        assert (await shared.send(None, "pause", commandID="1")).status == 200
+        queue.state = PlaybackState.PAUSED
+        assert (await shared.send(None, "play", commandID="2")).status == 200
+        shared.remote.player.resolve_output_protocol.return_value.play.assert_awaited_once()
+        queue.state = PlaybackState.PLAYING
+        assert (await shared.send(None, "seekTo", commandID="3", offset="34789")).status == 200
+        assert queue.elapsed_time == 34
+        assert (await shared.send(None, "skipNext", commandID="4")).status == 200
+        assert queue.current_item is shared.data.items[1]
+        assert queue.current_item.streamdetails.provider == "plex--christmas"
+        assert 'ratingKey="44"' in await _poll(shared)
+        assert (await shared.send(None, "skipPrevious", commandID="5")).status == 200
+        assert queue.current_item is shared.data.items[0]
+        assert (await shared.send(None, "stop", commandID="6")).status == 200
+        assert get_current_user() is shared.users["other"]
+    assert shared.data.userid == "adult"
+    assert [item.userid for item in shared.data.items] == ["adult"] * 3
+    ctrl.resume.assert_not_awaited()
+    ctrl.stop.assert_awaited_once_with("q1")
+    assert ctrl.mass.players.play_media.await_count == 3
+    ctrl._load_start_item.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "playMedia",
+        "createPlayQueue",
+        "refreshPlayQueue",
+        "skipTo",
+        "setParameters",
+        "stepBack",
+        "stepForward",
+        "play",
+        "skipPrevious",
+    ],
+)
+async def test_shared_refuses_unbounded_commands(shared: Any, command: str) -> None:
+    """Queue mutation, keyed selection, generic resume and out-of-window steps fail closed."""
+    assert (await shared.send(None, command, commandID="8")).status == 403
+    assert shared.data.queue.current_item is shared.data.items[0]
+    shared.ctrl.resume.assert_not_awaited()
+    shared.ctrl.mass.players.play_media.assert_not_awaited()
+
+
+@pytest.mark.parametrize("offset", ["-1", "180000", "9999999999999", "1.2", "", "NaN"])
+async def test_shared_seek_bounds(shared: Any, offset: str) -> None:
+    """Only integral millisecond offsets inside the current item are allowed."""
+    assert (await shared.send(None, "seekTo", commandID="5", offset=offset)).status == 403
+    shared.ctrl._load_item.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    ("profile", "headers", "query"),
+    [
+        ("20", {}, {}),
+        ("invalid", {}, {}),
+        ("", {}, {}),
+        (None, {"Authorization": "invalid"}, {}),
+        (None, {"X-Plex-Token": ""}, {}),
+        ("10", {"X-Plex-Token": "20"}, {}),
+        (None, {"Cookie": "token=invalid"}, {}),
+        (None, {"X-Plex-Target-Client-Identifier": "different"}, {}),
+        (None, {}, {"key": KEY}),
+        (None, {}, {"uri": "private"}),
+        (None, {}, {"type": "video"}),
+        (None, {}, {"machineIdentifier": "different"}),
+    ],
+)
+async def test_shared_never_downgrades(
+    shared: Any, profile: str | None, headers: dict[str, str], query: dict[str, str]
+) -> None:
+    """A bad credential or unexpected selector cannot enter the shared path."""
+    result = await shared.send(profile, "pause", headers, commandID="8", **query)
+    assert result.status in (403, 404)
+    if profile is not None:
+        query["token"] = profile
+    assert "ratingKey" not in await _poll(shared, urlencode(query), headers)
+    shared.ctrl.pause.assert_not_awaited()
+    shared.ctrl.mass.players.cmd_pause.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "field",
+    [
+        "active_group",
+        "synced_to",
+        "group_members",
+        "static_group_members",
+        "hide_in_ui",
+        "private",
+        "session_only",
+        "offline_by_power_control",
+        "available",
+        "enabled",
+        "type",
+        "active_source",
+    ],
+)
+async def test_shared_rechecks_player(shared: Any, field: str) -> None:
+    """A hidden, replaced, grouped or unavailable speaker immediately loses its grant."""
+    values = {
+        "group_members": ["q1", "other"],
+        "available": False,
+        "enabled": False,
+        "type": PlayerType.GROUP,
+        "active_source": "other",
+    }
+    setattr(shared.remote.player, field, values.get(field, True))
+    assert "ratingKey" not in await _poll(shared)
+    assert (await shared.send(None, "pause", commandID="10")).status == 403
+    shared.ctrl.pause.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "owner",
+        "deleted",
+        "disabled",
+        "revoked",
+        "permissions",
+        "filter",
+        "source",
+        "machine",
+        "section",
+        "stream",
+        "unknown",
+        "ended",
+        "empty",
+        "mixed",
+        "stale",
+        "restart",
+        "session",
+    ],
+)
+async def test_shared_rechecks_grant(shared: Any, change: str) -> None:
+    """The handoff is never itself proof of current authorization."""
+    owner = shared.users["adult"]
+    match change:
+        case "owner":
+            shared.data.userid = "other"
+        case "deleted":
+            del shared.users["adult"]
+        case "disabled":
+            owner.enabled = False
+        case "revoked":
+            shared.remote._revoke_shared_access(owner)
+        case "permissions":
+            owner.player_filter = ["q2"]
+        case "filter":
+            owner.provider_filter = ["plex--christmas"]
+        case "source":
+            shared.sources.pop(0)
+        case "machine":
+            shared.sources[0]._plex_server.machineIdentifier = "different"
+        case "section":
+            shared.sources[0]._plex_library.key = 7
+        case "stream":
+            shared.data.items[0].streamdetails.provider = "plex--second"
+        case "unknown":
+            shared.data.playback_profile_known = False
+        case "ended":
+            shared.data.queue.ended = True
+        case "empty":
+            shared.remote._bound_item_ids = ()
+        case "mixed":
+            shared.data.items[-1].userid = None
+        case "stale":
+            shared.data.items[-1].queue_item_id = "replacement"
+        case "restart":
+            await shared.remote.stop()
+        case "session":
+            shared.data.session_id = None
+    assert "ratingKey" not in await _poll(shared)
+    assert (await shared.send(None, "pause", commandID="8")).status == 403
+    shared.ctrl.pause.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    "change", ["failed", "guard", "source", "section", "revoked", "disabled", "revision", "session"]
+)
+async def test_shared_preparation_denial_is_non_destructive(shared: Any, change: str) -> None:
+    """A failure or access change during resolution cannot stop or advance existing audio."""
+    queue = shared.data.queue
+    previous = queue.current_item
+    target = shared.data.items[1]
+    session = shared.data.session_id
+
+    async def change_during_load(item: Any, **_kwargs: Any) -> None:
+        assert item is not target
+        item.streamdetails = _playing_details(shared, item, 0)
+        match change:
+            case "failed":
+                raise MediaNotFoundError("missing")
+            case "guard":
+                queue.extra_attributes[FAMILY_MODE] = True
+                target.media_item.metadata.explicit = True
+            case "source":
+                item.streamdetails.provider = "plex--second"
+            case "section":
+                item.streamdetails.data.librarySectionID = 1
+            case "revoked":
+                shared.remote._revoke_shared_access(shared.users["adult"])
+            case "disabled":
+                shared.remote.sharing_enabled = lambda _: False
+            case "revision":
+                shared.remote.play_queue_version += 1
+            case "session":
+                shared.data.session_id = "new"
+
+    shared.ctrl._load_item.side_effect = change_during_load
+    assert (await shared.send(None, "skipNext", commandID="11")).status == 403
+    shared.ctrl._load_item.assert_awaited_once()
+    shared.ctrl.mass.streams.audio.get_audio_buffer.assert_not_awaited()
+    shared.ctrl._load_start_item.assert_not_awaited()
+    shared.ctrl.mass.players.play_media.assert_not_awaited()
+    assert target.streamdetails is None
+    assert previous is queue.current_item
+    assert shared.data.session_id == ("new" if change == "session" else session)
+
+
+async def test_shared_never_crosses_handoffs(shared: Any) -> None:
+    """Pin the original generation before command serialization and refuse a repeated command."""
+    assert (await shared.send(None, "pause", commandID="1")).status == 200
+    async with shared.remote._command_lock:
+        replacement = asyncio.create_task(shared.send("20"))
+        await asyncio.sleep(0)
+        pending = asyncio.create_task(shared.send(None, "pause", commandID="2"))
+        await asyncio.sleep(0)
+    assert (await replacement).status == 200
+    assert (await pending).status == 403
+    _playing(shared)
+    assert (await shared.send(None, "pause", commandID="1")).status == 403
+    assert (await shared.send(None, "pause", commandID="2")).status == 403
+    shared.ctrl.pause.assert_awaited_once()
+    assert shared.data.userid == "other"
+    assert (await shared.send(None, "pause", commandID="3")).status == 200
+
+
+async def test_shared_listener_revocation_and_restart(shared: Any) -> None:
+    """Exercise the authentication manager subscription without binding a network port."""
+    remote = shared.remote
+    mass = shared.ctrl.mass
+    mass.loop = asyncio.get_running_loop()
+    mass.webserver.mass = mass
+    auth = AuthenticationManager(mass.webserver)
+    mass.webserver.auth.subscribe_user_access_revoked = auth.subscribe_user_access_revoked
+    with (
+        patch.object(web.TCPSite, "start", new_callable=AsyncMock),
+        patch.object(remote, "_sync_initial_queue_to_plex", new_callable=AsyncMock),
+    ):
+        await remote.start()
+        try:
+            auth._notify_user_access_revoked(shared.users["other"])
+            await asyncio.sleep(0)
+            assert 'ratingKey="43"' in await _poll(shared)
+            auth._notify_user_access_revoked(shared.users["adult"])
+            await asyncio.sleep(0)
+            assert "ratingKey" not in await _poll(shared)
+            assert (await shared.send(None, "pause", commandID="6")).status == 403
+            assert (await shared.send("10")).status == 200
+            assert 'ratingKey="43"' in await _poll(shared)
+        finally:
+            await remote.stop()
+        assert not auth._access_revoked_callbacks
+        await remote.start()
+        try:
+            assert "ratingKey" not in await _poll(shared)
+            assert (await shared.send(None, "pause", commandID="7")).status == 403
+        finally:
+            await remote.stop()
+        await asyncio.gather(*shared.pending)
+    shared.ctrl.pause.assert_not_awaited()
+
+
+async def test_shared_grant_requires_opt_in_before_handoff(home: Any) -> None:
+    """Neither an existing installation nor opting in mid-queue shares old playback."""
+    home.ctrl.play_index.side_effect = lambda *_args: _playing(home)
+    home.remote.sharing_enabled = lambda _: False
+    assert (await home.send("10")).status == 200
+    home.remote.sharing_enabled = lambda _: True
+    assert "ratingKey" not in await _poll(home)
+    assert (await home.send(None, "pause", commandID="23")).status == 403
+    assert (await home.send("10")).status == 200
+    assert 'ratingKey="43"' in await _poll(home)
+
+
+async def test_shared_opt_out_during_buffer_wait(shared: Any) -> None:
+    """An active probe cannot commit after consent is withdrawn and restored."""
+    audio = shared.ctrl.mass.streams.audio
+    started, resume = asyncio.Event(), asyncio.Event()
+    prepare = audio.get_audio_buffer.side_effect
+
+    async def wait(item: Any, **kwargs: Any) -> Any:
+        buffer = await prepare(item, **kwargs)
+        started.set()
+        await resume.wait()
+        assert not kwargs["consumer_connected"]()
+        return buffer
+
+    audio.get_audio_buffer.side_effect = wait
+    original = shared.data.queue.current_item
+    async with asyncio.timeout(3):
+        pending = asyncio.create_task(shared.send(None, "skipNext", commandID="30"))
+        await started.wait()
+        shared.remote.withdraw_sharing()
+        resume.set()
+        assert (await pending).status == 403
+    assert shared.data.queue.current_item is original
+    assert "ratingKey" not in await _poll(shared)
+    shared.ctrl.mass.players.play_media.assert_not_awaited()
+
+
+@pytest.mark.parametrize("change", ["group", "disabled", "opt-out", "session", "source"])
+async def test_sharing_does_not_revive_after_lifecycle_change(shared: Any, change: str) -> None:
+    """A fresh handoff is necessary even after returning to an eligible player."""
+    remote = shared.remote
+    assert 'ratingKey="43"' in await _poll(shared)
+    if change == "source":
+        shared.sources[1] = _source(shared.ctrl.mass, "christmas", 10, 2)
+    elif change == "session":
+        shared.data.session_id = "restarted"
+    else:
+        plugin: Any = PlexConnectProvider.__new__(PlexConnectProvider)
+        plugin.mass = shared.ctrl.mass
+        plugin.mass.players.resolve_player_id.side_effect = lambda value: value
+        plugin.mass_player_id = plugin._instance_player_id = "q1"
+        plugin._player_instance = SimpleNamespace(server=remote)
+        plugin._availability = Mock()
+        plugin._is_stopping = lambda: False
+        if change == "opt-out":
+            for _ in range(2):
+                await plugin.update_config(Mock(), {"values/trusted_speaker"})
+            plugin.mass.load_provider.assert_not_called()
+        else:
+            event = SimpleNamespace(object_id="q1", event=EventType.PLAYER_UPDATED)
+            remote.player.group_members = ["q1", "q2"] if change == "group" else []
+            remote.player.enabled = change != "disabled"
+            plugin._on_mass_player_event(event)
+            remote.player.group_members = []
+            remote.player.enabled = True
+            plugin._on_mass_player_event(event)
+        assert remote.shared_binding is None
+    assert "ratingKey" not in await _poll(shared)
+    assert (await shared.send(None, "pause", commandID="19")).status == 403
+    shared.ctrl.pause.assert_not_awaited()
+
+
+async def test_shared_refresh_and_reverse_sync(shared: Any) -> None:
+    """Verified refresh can replace the tail; an MA edit cannot add to the shared grant."""
+    refreshed = _queue(_item(1), _item(2, 48))
+    refreshed.playQueueVersion = 3
+    with patch.object(PlayQueue, "get", return_value=refreshed):
+        assert (await shared.send("10", "refreshPlayQueue", playQueueID="5")).status == 200
+    assert "skipNext" in await _poll(shared)
+    assert (await shared.send(None, "skipNext", commandID="21")).status == 200
+    assert 'ratingKey="48"' in await _poll(shared)
+    with user_auth_context(shared.users["adult"]):
+        track = await shared.sources[0].get_track("/library/metadata/49")
+        await shared.ctrl.play_media("q1", track, QueueOption.ADD)
+    shared.sources[0]._plex_server.fetchItem.side_effect = lambda key: _item(
+        2 if key.endswith("/48") else 1, int(key.rsplit("/", 1)[1])
+    )
+    mirrored = _queue(_item(1), _item(2, 48), _item(1, 49))
+    with patch.object(PlayQueue, "create", return_value=mirrored) as create:
+        await shared.remote._sync_ma_queue_to_plex()
+        create.assert_called_once()
+    assert "ratingKey" not in await _poll(shared)
+    assert (await shared.send(None, "skipNext", commandID="22")).status == 403
+    assert shared.data.queue.current_item is shared.data.items[1]
+
+
+async def test_shared_child_and_guard_are_independent(shared: Any) -> None:
+    """A child handoff only admits Kids, even when clean filtering is disabled."""
+    shared.users["child"].provider_filter = ["plex--kids"]
+    kids = [_track(f"/library/metadata/{key}", "plex--kids", "plex--kids") for key in (43, 46)]
+    shared.ctrl.mass.music.get_item_by_uri = AsyncMock(
+        side_effect={t.uri: t for t in kids}.__getitem__
+    )
+    with patch.object(PlayQueue, "get", return_value=_queue(_item(3), _item(1, 44))):
+        assert (await shared.send("30", containerKey=QUEUE)).status == 403
+    with patch.object(PlayQueue, "get", return_value=_queue(_item(3), _item(3, 46))):
+        assert (await shared.send("30", containerKey=QUEUE)).status == 200
+        await asyncio.gather(*shared.pending)
+    assert shared.data.userid == "child"
+    shared.data.items[1].media_item.metadata.explicit = True
+    shared.data.queue.extra_attributes[FAMILY_MODE] = True
+    assert "skipNext" not in await _poll(shared)
+    assert (await shared.send(None, "skipNext", commandID="23")).status == 403
+    shared.data.queue.extra_attributes[FAMILY_MODE] = False
+    assert "skipNext" in await _poll(shared)
+    assert (await shared.send(None, "playMedia", key=KEY)).status == 403
+    assert (await shared.send(None, "skipNext", commandID="24")).status == 200
+    assert shared.data.queue.current_item.userid == "child"
+    assert shared.data.queue.current_item.streamdetails.provider == "plex--kids"
+
+
+async def test_shared_public_section_does_not_expose_private_tail(shared: Any) -> None:
+    """Public access to the configured section cannot change or browse a private queue."""
+    shared.records["plex--ordinary"].sharing = ProviderSharing.EVERYONE
+    set_music_source_access(shared.ctrl.mass, shared.records)
+    assert (await shared.send(None, "skipNext", commandID="25")).status == 200
+    assert 'ratingKey="44"' in await _poll(shared)
+    assert (await shared.send(None, "refreshPlayQueue", playQueueID="5")).status == 403
+    assert (await shared.send(None, "skipTo", key=KEY)).status == 403
+    shared.remote.withdraw_sharing()
+    assert "ratingKey" not in await _poll(shared)
+    assert (await shared.send(None, "pause", commandID="26")).status == 403
+    assert shared.data.userid == "adult"
+
+
+async def test_subscription_never_inherits_shared_poll(shared: Any) -> None:
+    """A subscription remains state-only before and after losing shared access."""
+    remote = shared.remote
+    post = shared.ctrl.mass.http_session.post
+    post.return_value.__aenter__.return_value.status = 200
+    headers = {"X-Plex-Client-Identifier": "listener"}
+    request = make_mocked_request("GET", "/player/timeline/subscribe?port=9000", headers=headers)
+    assert (await remote.handle_subscribe(request)).status == 200
+    assert 'ratingKey="43"' in await _poll(shared, headers=headers)
+    remote.withdraw_sharing()
+    await remote._send_timeline("listener")
+    assert post.call_count == 2
+    for call in post.call_args_list:
+        xml = call.kwargs["data"]
+        assert all(value not in xml for value in ("ratingKey", "title=", KEY, "playQueue"))
+    remote.subscriptions["listener"]["last_update"] = time.time() - 100
+    await PlexRemoteControlServer._broadcast_timeline(remote)
+    assert not remote.subscriptions
+    assert post.call_count == 2
 
 
 @pytest.fixture

@@ -1718,6 +1718,146 @@ class PlayerQueuesController(
         self._check_player_permission(queue_id)
         await self._play_index(queue_id, index, seek_position or None, fade_in)
 
+    @handle_play_action
+    async def unpause_current(self, queue_id: str) -> None:
+        """Unpause an active stream without falling back to starting a queue."""
+        self._check_player_permission(queue_id)
+        queue = self._require_active_queue(queue_id)
+        if (
+            queue.state != PlaybackState.PAUSED
+            or not queue.current_item
+            or blocked_item(self.mass, queue, queue.current_item)
+            or self.has_lost_paused_stream(queue_id)
+        ):
+            raise InsufficientPermissions
+        player = self.mass.players.get_player(queue_id, True)
+        if not player or not (protocol := player.resolve_output_protocol()):
+            raise PlayerUnavailableError
+        async with self.mass.players.wait_for_player_update(
+            queue_id,
+            attribute_name="playback_state",
+            attribute_value=PlaybackState.PLAYING,
+            timeout=PLAYBACK_START_TIMEOUT,
+        ):
+            await protocol.play()
+
+    @handle_play_action
+    async def play_exact_item(
+        self,
+        queue_id: str,
+        item: QueueItem,
+        position: int,
+        recheck: Callable[[QueueItem], Awaitable[None]],
+        *,
+        source: tuple[str, str],
+        eligible: Callable[[], bool],
+    ) -> None:
+        """
+        Start only the given track, without automatic advance or refill on failure.
+
+        :param queue_id: Active queue to control.
+        :param item: The existing queue entry, not a new selection.
+        :param position: Position in seconds within the track.
+        :param recheck: Validate the resolved source and current authorization before commit.
+        :param source: Only this provider instance and recording may be requested.
+        :param eligible: Whether the operation is still wanted after waiting for audio.
+        """
+        self._check_player_permission(queue_id)
+        queue = self._require_active_queue(queue_id)
+        index = self.index_by_id(queue_id, item.queue_item_id)
+        session = self._queue_data[queue_id].session_id
+        if (
+            not session
+            or index is None
+            or self.get_item(queue_id, index) is not item
+            or not isinstance(item.media_item, Track)
+            or position < 0
+            or (position and (not item.duration or position >= item.duration))
+        ):
+            raise InsufficientPermissions
+        # A speculative load must not release the current buffer or update its seek position.
+        prepared = replace(
+            item,
+            media_item=replace(
+                item.media_item, provider_mappings=item.media_item.provider_mappings.copy()
+            ),
+            streamdetails=None,
+            extra_attributes=item.extra_attributes.copy(),
+        )
+        await self._load_item(prepared, seek_position=position, exact_source=source)
+        await recheck(prepared)
+        details = prepared.streamdetails
+        if (
+            not prepared.available
+            or not details
+            or not isinstance(prepared.media_item, Track)
+            or (details.provider, details.item_id) != source
+            or details.seek_position != position
+            or (position and not details.allow_seek)
+            or (position and position >= (details.duration or prepared.duration or 0))
+        ):
+            raise InsufficientPermissions
+        # Library enrichment may have added other recordings. Offer only the approved
+        # mapping to buffer selection; keep all metadata on the committed queue item.
+        resolved = prepared.media_item
+        mappings = {
+            mapping
+            for mapping in resolved.provider_mappings
+            if mapping.available and (mapping.provider_instance, mapping.item_id) == source
+        }
+        if not mappings:
+            raise InsufficientPermissions
+        prepared.media_item = replace(resolved, provider_mappings=mappings)
+
+        def still_wanted() -> bool:
+            return (
+                prepared.streamdetails is details
+                and (details.provider, details.item_id) == source
+                and self.get_item(queue_id, index) is item
+                and self.get(queue_id) is queue
+                and self._queue_data[queue_id].session_id == session
+                and queue.active
+                and item.available
+                and eligible()
+            )
+
+        # A previous item is outside normal prefetch scope. Claim just this copy while
+        # probing the first audio, with no wait/reselection or eviction of another player.
+        audio = self.mass.streams.audio
+        release = audio.claim_item(prepared, session, "exact start")
+        try:
+            buffer = await audio.get_audio_buffer(
+                prepared,
+                seek_position_ms=position * 1000,
+                reason="prepare",
+                capacity_wait_timeout=0,
+                allow_provider_match=False,
+                take_over_slots=False,
+                consumer_connected=still_wanted,
+            )
+            prepared.media_item = resolved
+            await recheck(prepared)
+            if (
+                buffer is None
+                or buffer.has_error
+                or details.buffer is not buffer
+                or not buffer.is_valid(position * 1000)
+                or not still_wanted()
+                or details.seek_position != position
+                or (position and not details.allow_seek)
+                or blocked_item(self.mass, queue, item)
+                or blocked_item(self.mass, queue, prepared)
+                or (position and position >= (details.duration or prepared.duration or 0))
+            ):
+                raise InsufficientPermissions
+            await self._commit_exact_item(queue, index, item, prepared, position)
+        finally:
+            try:
+                if item.streamdetails is not details and details.buffer:
+                    await details.buffer.clear()
+            finally:
+                release()
+
     @api_command("player_queues/play_index_with_briefing", required_scope=Scope.QUEUES_CONTROL)
     @handle_play_action
     async def play_index_with_briefing(
@@ -4497,6 +4637,53 @@ class PlayerQueuesController(
         with self.mass.players.without_member_power_on():
             await self.play_index(queue_id, index)
 
+    async def _commit_exact_item(
+        self, queue: PlayerQueue, index: int, item: QueueItem, prepared: QueueItem, position: int
+    ) -> None:
+        """Hand prepared audio to the player, restoring the selection if it refuses the start."""
+        data = self._queue_data[queue.queue_id]
+        previous = replace(item)
+        current = queue.current_item
+        current_index = queue.current_index
+        buffered = queue.index_in_buffer
+        elapsed = queue.elapsed_time, queue.elapsed_time_last_updated
+        details = prepared.streamdetails
+        assert details is not None
+        assert details.buffer is not None
+        item.media_item = prepared.media_item
+        item.streamdetails = details
+        item.duration = prepared.duration
+        item.extra_attributes = prepared.extra_attributes
+        # Future seeks replace the live item's details, not the speculative copy's.
+        details.buffer.may_release = lambda buffer: not self.audio_in_scope(item, buffer)
+        try:
+            await self._play_index(queue.queue_id, index, position, False, prepared_item=item)
+        except BaseException:
+            # The device may already have seen the command. Never resurrect an old
+            # session or overwrite a newer handoff while recovering the queue position.
+            if (
+                self._queue_data.get(queue.queue_id) is data
+                and data.queue is queue
+                and self.get_item(queue.queue_id, index) is item
+                and item.streamdetails is details
+                and data.session_id in (None, details.queue_session_id)
+                and data.started_session_id == details.queue_session_id
+                and queue.current_item is item
+            ):
+                item.media_item = previous.media_item
+                item.streamdetails = previous.streamdetails
+                item.duration = previous.duration
+                item.extra_attributes = previous.extra_attributes
+                queue.current_item = current
+                queue.current_index = current_index
+                queue.index_in_buffer = buffered
+                queue.elapsed_time, queue.elapsed_time_last_updated = elapsed
+                self._move_position_in_item(data, int(queue.elapsed_time))
+                if data.session_id:
+                    self._end_session(data, data.session_id)
+                self.signal_update(queue.queue_id)
+            raise
+
     async def _play_index(
         self,
         queue_id: str,
@@ -4507,6 +4694,7 @@ class PlayerQueuesController(
         briefing: PreparedBriefing | None = None,
         briefing_owner: dict[str, Any] | None = None,
         idle_alarm: bool = False,
+        prepared_item: QueueItem | None = None,
     ) -> None:
         """
         Start playback of the queue at an item, or at the first playable item after it.
@@ -4570,7 +4758,14 @@ class PlayerQueuesController(
 
             # try to load the item, retry with next item if it fails
             requested_index = index
-            if idle_alarm:
+            if prepared_item is not None:
+                queue_item = prepared_item
+                assert queue_item.streamdetails is not None
+                queue_item.streamdetails.queue_session_id = session_id
+                self._make_start_item_current(
+                    queue_id, queue_data, index, queue_item, seek_position
+                )
+            elif idle_alarm:
                 # Load just the selected track before touching the speaker. Normal
                 # queue exhaustion may skip tracks or stop the player.
                 try:

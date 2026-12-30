@@ -6,7 +6,7 @@ import asyncio
 import json
 import re
 import secrets
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, cast
 from urllib.parse import unquote
 
@@ -90,6 +90,18 @@ class IdentityCheck:
 
 
 @dataclass(frozen=True, slots=True)
+class AppliedTrack:
+    """Provenance at verified enqueue, independent of MA's later metadata refreshes."""
+
+    player_id: str
+    instance: str
+    section: int
+    machine: str
+    key: str
+    owner: str | None
+
+
+@dataclass(frozen=True, slots=True)
 class PlaybackBinding:
     """One verified queue generation. Never retain a controller's credential."""
 
@@ -97,6 +109,7 @@ class PlaybackBinding:
     sources: tuple[PlexProvider, ...]
     client: PlayerQueueClient
     identity: tuple[str, str] | None = None
+    applied: dict[str, AppliedTrack] = field(default_factory=dict, compare=False, repr=False)
 
     def same_account(self, other: PlaybackBinding) -> bool:
         """Require the same MA listener, Plex profile and live source instances."""
@@ -157,12 +170,28 @@ class PlaybackBinding:
         data = self.sources[0].mass.player_queues.queue_data_or_none(player_id)
         if not data or data.userid != self.userid or len(data.items) != start + len(tracks):
             raise PlaybackDenied
+        applied: dict[str, AppliedTrack] = {}
+        access = music_sources_access(self.sources[0].mass) if self.identity else {}
         for item, track in zip(data.items[start:], tracks, strict=True):
             if (
                 item.userid != self.userid
                 or plex_key_for_item(item.media_item, track.provider) != track.item_id
             ):
                 raise PlaybackDenied
+            if self.userid and self.identity:
+                source = next((p for p in self.sources if p.instance_id == track.provider), None)
+                if not source or source.instance_id not in access:
+                    raise PlaybackDenied
+                record = access[source.instance_id]
+                applied[item.queue_item_id] = AppliedTrack(
+                    player_id,
+                    source.instance_id,
+                    source._plex_library.key,
+                    source._plex_server.machineIdentifier,
+                    track.item_id,
+                    record.owner if record else None,
+                )
+        self.applied.update(applied)
 
     async def track(self, item: Any) -> Track:
         """Keep the exact section and edition when resolving through MA's provider cache."""
@@ -281,6 +310,28 @@ def public_source(provider: PlexProvider) -> bool:
     )
 
 
+def credential_present_outside_plex_fields(request: web.Request) -> bool:
+    """Reject ambiguous credentials rather than picking one or falling back to sharing."""
+    return any(
+        "token" in key.lower() or key.lower() in {"authorization", "proxy-authorization"}
+        for key in (
+            *(k for k in request.headers if k.lower() != "x-plex-token"),
+            *(k for k in request.query if k not in ("token", "X-Plex-Token")),
+            *request.cookies,
+        )
+    )
+
+
+def credential_present(request: web.Request) -> bool:
+    """Never reinterpret an attempted authentication as a shared operation."""
+    return (
+        "token" in request.query
+        or "X-Plex-Token" in request.headers
+        or "X-Plex-Token" in request.query
+        or credential_present_outside_plex_fields(request)
+    )
+
+
 async def authorize(
     provider: PlexProvider,
     player_id: str,
@@ -289,14 +340,14 @@ async def authorize(
     check: IdentityCheck,
 ) -> tuple[PlaybackBinding, User | None]:
     """Bind a verified Plex account to exactly one MA owner on this server."""
-    check.credential_present = (
-        "token" in request.query
-        or "X-Plex-Token" in request.headers
-        or "X-Plex-Token" in request.query
-    )
+    check.credential_present = credential_present(request)
     machine = provider._plex_server.machineIdentifier
     if (
         not machine
+        or request.headers.getall(
+            "X-Plex-Target-Client-Identifier", [headers["X-Plex-Client-Identifier"]]
+        )
+        != [headers["X-Plex-Client-Identifier"]]
         or request.query.getall("providerIdentifier", ["com.plexapp.plugins.library"])
         != ["com.plexapp.plugins.library"]
         or any(
@@ -305,12 +356,16 @@ async def authorize(
         )
     ):
         raise PlaybackDenied
-    credentials = request.query.getall("token", [])
-    if not credentials:
-        credentials = request.headers.getall("X-Plex-Token", []) + request.query.getall(
-            "X-Plex-Token", []
-        )
-    if len(credentials) > 1 or (credentials and not re.fullmatch(r"[!-~]{1,2048}", credentials[0])):
+    credentials = (
+        request.query.getall("token", [])
+        + request.headers.getall("X-Plex-Token", [])
+        + request.query.getall("X-Plex-Token", [])
+    )
+    if (
+        len(credentials) > 1
+        or (credentials and not re.fullmatch(r"[!-~]{1,2048}", credentials[0]))
+        or credential_present_outside_plex_fields(request)
+    ):
         raise PlaybackDenied
 
     mass = provider.mass

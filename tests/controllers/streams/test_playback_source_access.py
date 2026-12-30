@@ -149,6 +149,41 @@ def _private(owner: str) -> ProviderAccess:
     return ProviderAccess(owner=owner, sharing=ProviderSharing.PRIVATE)
 
 
+@pytest.mark.parametrize("case", ["allowed", "wrong_key", "private", "missing", "substitute"])
+async def test_exact_recording_never_tries_an_alternative(case: str) -> None:
+    """Even cached, higher-quality and sibling copies cannot substitute for an exact request."""
+    own = _provider(OWN_TIDAL)
+    sibling = _provider(OTHER_TIDAL)
+    better = _provider(EVERYONE_QOBUZ)
+    audio = _audio(
+        {OWN_TIDAL: own, OTHER_TIDAL: sibling, EVERYONE_QOBUZ: better},
+        {
+            OWN_TIDAL: _private(OTHER_USER_ID if case == "private" else USER_ID),
+            OTHER_TIDAL: None,
+            EVERYONE_QOBUZ: None,
+        },
+        _user(),
+    )
+    item = _queue_item(_mapping(OWN_TIDAL), _mapping(EVERYONE_QOBUZ, ContentType.FLAC))
+    item.streamdetails = _cached_details(EVERYONE_QOBUZ)
+    source = (OWN_TIDAL, "other" if case == "wrong_key" else ITEM_ID)
+    if case == "missing":
+        own.get_stream_details.side_effect = MediaNotFoundError("missing")
+        assert isinstance(audio.mass, MagicMock)
+        audio.mass.music.mark_provider_mapping_unavailable = AsyncMock()
+        audio.mass.create_task.side_effect = lambda coro: coro.close()
+    elif case == "substitute":
+        own.get_stream_details.return_value = _cached_details(OTHER_TIDAL)
+    if case == "allowed":
+        assert (await audio.get_stream_details(item, exact_source=source)).provider == OWN_TIDAL
+    else:
+        with pytest.raises(MediaNotFoundError):
+            await audio.get_stream_details(item, exact_source=source)
+    assert own.get_stream_details.await_count == (0 if case in ("wrong_key", "private") else 1)
+    sibling.get_stream_details.assert_not_awaited()
+    better.get_stream_details.assert_not_awaited()
+
+
 async def test_a_private_source_of_another_member_is_never_a_candidate() -> None:
     """Another member's private account never serves a play, whatever its quality."""
     own = _provider(OWN_TIDAL)

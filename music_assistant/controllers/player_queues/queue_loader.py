@@ -445,6 +445,8 @@ class QueueLoaderMixin(_PlayerQueuesBase):
         is_start: bool = False,
         seek_position: int = 0,
         fade_in: bool = False,
+        *,
+        exact_source: tuple[str, str] | None = None,
     ) -> None:
         """
         Try to load the stream details for the given queue item.
@@ -453,6 +455,7 @@ class QueueLoaderMixin(_PlayerQueuesBase):
         :param is_start: Whether this item starts playback, rather than following another item.
         :param seek_position: Position (in seconds) to start playback from.
         :param fade_in: Whether to fade in the audio.
+        :param exact_source: Limit stream selection to this provider instance and recording.
         """
         queue_id = queue_item.queue_id
         queue = self._queue_data[queue_id].queue
@@ -554,6 +557,7 @@ class QueueLoaderMixin(_PlayerQueuesBase):
             seek_position=seek_position,
             fade_in=fade_in,
             prefer_album_loudness=self._plays_as_album_track(queue_item),
+            exact_source=exact_source,
         )
         if (origin := queue_item.origin) is not None:
             self.logger.debug(

@@ -217,6 +217,21 @@ async def test_a_copy_below_the_upgrade_quality_plays_a_better_match() -> None:
     mass.music.tracks.add_unclaimed_provider_mappings.assert_awaited_once_with(LIBRARY_ID, [match])
 
 
+async def test_exact_source_skips_quality_search() -> None:
+    """A hard recording restriction takes precedence over the upgrade preference."""
+    local = _provider(LOCAL, streaming=False)
+    tidal = _provider(TIDAL)
+    mass = _mass([local, tidal])
+    mass.music.tracks.match_provider.return_value = [_mapping(TIDAL, TIDAL_ID, FLAC)]
+    mp3 = _mapping(LOCAL, LOCAL_ID, MP3)
+    details = await StreamsAudio(mass).get_stream_details(
+        _queue_item(mp3, pinned=mp3), exact_source=(LOCAL, LOCAL_ID)
+    )
+    assert (details.provider, details.item_id) == (LOCAL, LOCAL_ID)
+    mass.music.tracks.match_provider.assert_not_awaited()
+    tidal.get_stream_details.assert_not_awaited()
+
+
 async def test_the_search_runs_once_per_queue_item() -> None:
     """A copy the search does not find stays as chosen, and the item is not searched again."""
     local = _provider(LOCAL, streaming=False)

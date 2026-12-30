@@ -1022,6 +1022,8 @@ class StreamsAudio:
         fade_in: bool = False,
         prefer_album_loudness: bool = False,
         excluded_provider_instances: set[str] | None = None,
+        *,
+        exact_source: tuple[str, str] | None = None,
     ) -> StreamDetails:
         """
         Get streamdetails for the given QueueItem.
@@ -1035,6 +1037,7 @@ class StreamsAudio:
         :param fade_in: Whether playback should fade in.
         :param prefer_album_loudness: Whether album loudness should be preferred.
         :param excluded_provider_instances: Provider instances to skip during this selection.
+        :param exact_source: Require this provider instance and item ID, without alternatives.
         """
         lock_key = (queue_item.queue_id, queue_item.queue_item_id)
         if (details_lock := self._stream_details_locks.get(lock_key)) is None:
@@ -1052,6 +1055,7 @@ class StreamsAudio:
                 fade_in,
                 prefer_album_loudness,
                 excluded_provider_instances,
+                exact_source,
             )
             queue_item.streamdetails = streamdetails
             self.mass.streams.audio_analysis.record_related_items(
@@ -3941,6 +3945,7 @@ class StreamsAudio:
         fade_in: bool,
         prefer_album_loudness: bool,
         excluded_provider_instances: set[str] | None,
+        exact_source: tuple[str, str] | None = None,
     ) -> StreamDetails:
         """
         Resolve streamdetails for the given QueueItem within its streamdetails lock.
@@ -3950,6 +3955,7 @@ class StreamsAudio:
         :param fade_in: Whether playback should fade in.
         :param prefer_album_loudness: Whether album loudness should be preferred.
         :param excluded_provider_instances: Provider instances to skip during this selection.
+        :param exact_source: Require this provider instance and item ID, without alternatives.
         """
         mass = self.mass
         streamdetails: StreamDetails | None = None
@@ -3977,6 +3983,11 @@ class StreamsAudio:
         )
         if (
             queue_item.streamdetails
+            and (
+                exact_source is None
+                or (queue_item.streamdetails.provider, queue_item.streamdetails.item_id)
+                == exact_source
+            )
             # cached details of an excluded instance are exactly what we select away from
             and queue_item.streamdetails.provider not in excluded_provider_instances
             # nor of a source that is no longer one of the playback user's; an account that
@@ -4035,7 +4046,20 @@ class StreamsAudio:
                     stand_ins=stand_ins,
                 )
 
-            candidates = streamdetail_candidates(allowed, sources.stand_ins)
+            candidates = streamdetail_candidates(
+                allowed, sources.stand_ins if exact_source is None else ()
+            )
+            if exact_source is not None:
+                # An origin pin is a ranking preference. A hard source restriction must
+                # also exclude sibling accounts and other editions on the same account.
+                candidates = [
+                    (mapping, provider)
+                    for mapping, provider in candidates
+                    if (mapping.provider_instance, mapping.item_id) == exact_source
+                    and provider.instance_id == exact_source[0]
+                ]
+                if not candidates:
+                    raise MediaNotFoundError("The requested recording is unavailable")
             if not candidates and allowed is not None:
                 # tell an item blocked by the user's music sources apart from one whose
                 # sources are merely unreachable, by rebuilding without the restriction
@@ -4045,6 +4069,7 @@ class StreamsAudio:
                     raise MediaNotFoundError(msg, translation_key="media_not_available_for_user")
             if (
                 not candidates
+                and exact_source is None
                 # a reselection around a source at its stream limit follows a selection that
                 # searched already
                 and not excluded_provider_instances
@@ -4064,6 +4089,7 @@ class StreamsAudio:
                 candidates = streamdetail_candidates(allowed, sources.stand_ins)
             if (
                 policy.upgrade_below is not None
+                and exact_source is None
                 # a reselection around a source at its stream limit wants any copy that plays
                 and not excluded_provider_instances
                 and candidates
@@ -4077,7 +4103,10 @@ class StreamsAudio:
                 candidates, media_item
             )
 
-            if not streamdetails:
+            if not streamdetails or (
+                exact_source is not None
+                and (streamdetails.provider, streamdetails.item_id) != exact_source
+            ):
                 msg = f"Unable to retrieve streamdetails for {queue_item.name} ({queue_item.uri})"
                 raise MediaNotFoundError(msg)
             if media_item.provider == "library":
@@ -4348,7 +4377,7 @@ class StreamsAudio:
                     user=user,
                     may_release=partial(self._may_release_audio, queue_item),
                     on_created=partial(self.mass.player_queues.register_audio_buffer, queue_item),
-                    wanted=partial(self.mass.player_queues.wants_audio, queue_item),
+                    wanted=partial(self._wants_stream_slot, queue_item, consumer_connected),
                 )
             except AudioNotWanted:
                 self.logger.debug(

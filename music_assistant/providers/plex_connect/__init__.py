@@ -50,6 +50,7 @@ CONF_MASS_PLAYER_ID = "mass_player_id"
 CONF_PLEX_PROVIDER_ID = "plex_provider_id"
 CONF_PLAYER_NAME = "player_name"
 CONF_DEVICE_CLASS = "device_class"
+CONF_TRUSTED_SPEAKER = "trusted_speaker"
 CONF_PORT = "port"
 # plex.tv device token, stored in setup_data (encrypted) once the player is linked
 CONF_PLEXTV_TOKEN = "plextv_token"  # noqa: S105 - config key
@@ -116,6 +117,13 @@ class PlexConnectProvider(PluginProvider):
         """Return Config entries to configure this provider."""
         linked = bool(self.get_setup_value(CONF_PLEXTV_TOKEN))
         return (*self._option_entries(), *self._plextv_link_entries(linked=linked))
+
+    async def update_config(self, config: ProviderConfig, changed_keys: set[str]) -> None:
+        """Apply a trust change without restarting the listener or losing playback."""
+        trust_key = f"values/{CONF_TRUSTED_SPEAKER}"
+        if trust_key in changed_keys and self._player_instance and self._player_instance.server:
+            self._player_instance.server.withdraw_sharing()
+        await super().update_config(config, changed_keys - {trust_key})
 
     async def handle_config_action(self, action: str) -> tuple[ConfigEntry, ...]:
         """
@@ -203,6 +211,20 @@ class PlexConnectProvider(PluginProvider):
         """Return the player's current ID after a merge."""
         return self.mass.players.resolve_player_id(self.mass_player_id)
 
+    def _sharing_enabled(self, player_id: str) -> bool:
+        """Check the saved opt-in on this exact receiver, never a merge successor."""
+        return (
+            not self._is_stopping()
+            and player_id == self.mass_player_id == self._player_id
+            and self._instance_player_id == player_id
+            and self.mass.get_provider(self.instance_id) is self
+            and self.mass.get_provider(self.plex_provider_id) is self._plex_provider
+            and self.mass.config.get_raw_provider_config_value(
+                self.instance_id, CONF_TRUSTED_SPEAKER
+            )
+            is True
+        )
+
     def _option_entries(self) -> tuple[ConfigEntry, ...]:
         """Return the editable option entries for this instance."""
         return (
@@ -226,6 +248,12 @@ class PlexConnectProvider(PluginProvider):
                     ConfigValueOption("pc"),
                     ConfigValueOption("cloud"),
                 ],
+            ),
+            ConfigEntry(key="trusted_speaker_warning", type=ConfigEntryType.ALERT, required=False),
+            ConfigEntry(
+                key=CONF_TRUSTED_SPEAKER,
+                type=ConfigEntryType.BOOLEAN,
+                default_value=False,
             ),
             ConfigEntry(
                 key=CONF_PORT,
@@ -524,6 +552,7 @@ class PlexConnectProvider(PluginProvider):
             port=self._allocated_port,
             device_class=self.device_class,
             remote_control=True,
+            sharing_enabled=self._sharing_enabled,
         )
 
         try:
@@ -580,6 +609,12 @@ class PlexConnectProvider(PluginProvider):
         player_id = self._player_id
         if event.object_id not in (self.mass_player_id, player_id, self._instance_player_id):
             return
+        if (
+            self._player_instance
+            and (server := self._player_instance.server)
+            and (event.event == EventType.PLAYER_REMOVED or not server.can_share_player(player_id))
+        ):
+            server.withdraw_sharing()
         came_available = self._availability.became_available(event)
         if event.event == EventType.PLAYER_REMOVED:
             if event.object_id != player_id:

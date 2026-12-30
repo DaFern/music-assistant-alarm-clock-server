@@ -8,8 +8,10 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import aiohttp
 import pytest
-from music_assistant_models.errors import ActionUnavailable
+from music_assistant_models.auth import User, UserRole
+from music_assistant_models.errors import ActionUnavailable, InsufficientPermissions
 
+from music_assistant.controllers.webserver.helpers.auth_middleware import user_auth_context
 from music_assistant.providers import plex_connect
 from music_assistant.providers.plex_connect import (
     CONF_ACTION_COMPLETE_LINK,
@@ -77,6 +79,55 @@ def plextv_client() -> Generator[MagicMock]:
     client.delete_device = AsyncMock()
     with patch.object(plex_connect, "PlexTvClient", return_value=client):
         yield client
+
+
+async def test_trusted_speaker_is_explicit_and_stable() -> None:
+    """Read saved consent for the selected player only, including on an existing install."""
+    provider = _make_provider()
+    entries = await provider.get_config_entries()
+    warning = _entry(entries, "trusted_speaker_warning")
+    toggle = _entry(entries, "trusted_speaker")
+    assert warning
+    assert not warning.hidden
+    assert toggle
+    assert toggle.default_value is False
+    provider._instance_player_id = "player1"
+    provider._plex_provider = MagicMock()
+    provider.mass.get_provider.side_effect = {
+        provider.instance_id: provider,
+        "plexprov1": provider._plex_provider,
+    }.get
+    provider.mass.players.resolve_player_id.side_effect = lambda value: value
+    saved = provider.mass.config.get_raw_provider_config_value
+    for value in (None, False, "true", 1):
+        saved.return_value = value
+        assert not provider._sharing_enabled("player1")
+    saved.return_value = True
+    assert provider._sharing_enabled("player1")
+    assert not provider._sharing_enabled("player2")
+    provider.mass.players.resolve_player_id.side_effect = lambda _: "merged"
+    assert not provider._sharing_enabled("merged")
+    assert not provider._sharing_enabled("player1")
+
+
+async def test_trust_is_an_administrator_setting(mass_minimal: Any) -> None:
+    """Owning a music source grants no permission to opt a plugin into sharing."""
+    instance = "plex_connect--test"
+    mass_minimal.config.set(
+        f"providers/{instance}",
+        {"type": "plugin", "domain": "plex_connect", "instance_id": instance, "values": {}},
+    )
+    for role in (UserRole.USER, UserRole.GUEST, UserRole.SERVICE):
+        with (
+            user_auth_context(User(user_id="member", username="member", role=role)),
+            pytest.raises(InsufficientPermissions),
+        ):
+            await mass_minimal.config.save_provider_config(
+                "plex_connect", {"trusted_speaker": True}, instance_id=instance
+            )
+    with user_auth_context(User(user_id="admin", username="admin", role=UserRole.ADMIN)):
+        assert mass_minimal.config.can_manage_provider(instance)
+    assert mass_minimal.config.get_raw_provider_config_value(instance, "trusted_speaker") is None
 
 
 async def test_no_token_shows_link_action(plextv_client: MagicMock) -> None:

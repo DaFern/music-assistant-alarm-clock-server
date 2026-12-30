@@ -17,7 +17,7 @@ from music_assistant_models.enums import ConfigEntryType, ProviderType
 from music_assistant.helpers.config_entries import PLAYBACK_TARGET_TYPES
 from music_assistant.models.setup_flow import AbortFlow, SetupFlowError
 
-from . import CONF_MASS_PLAYER_ID, CONF_PLEX_PROVIDER_ID, CONF_PLEXTV_TOKEN
+from . import CONF_MASS_PLAYER_ID, CONF_PLEX_PROVIDER_ID, CONF_PLEXTV_TOKEN, CONF_TRUSTED_SPEAKER
 
 if TYPE_CHECKING:
     from music_assistant_models.config_entries import ConfigValueType
@@ -69,11 +69,22 @@ async def run_setup(session: SetupSession) -> None:
             if session.context.instance_id
             else setup_data.get(CONF_PLEXTV_TOKEN)
         )
-        if linked and any(
+        changed = any(
             submitted[key] != original_values.get(key)
             for key in (CONF_PLEX_PROVIDER_ID, CONF_MASS_PLAYER_ID)
-        ):
+        )
+        if linked and changed:
             errors = {"base": "plextv_unlink_required"}
+            continue
+        if (
+            changed
+            and session.context.instance_id
+            and session.mass.config.get_raw_provider_config_value(
+                session.context.instance_id, CONF_TRUSTED_SPEAKER
+            )
+            is True
+        ):
+            errors = {"base": "disable_sharing_required"}
             continue
         setup_data.update(submitted)
         try:

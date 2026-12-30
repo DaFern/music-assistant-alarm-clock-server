@@ -16,24 +16,30 @@ from typing import TYPE_CHECKING, Any
 
 import requests
 from aiohttp import ClientError, web
-from music_assistant_models.enums import EventType
-from music_assistant_models.errors import InsufficientPermissions, MediaNotFoundError
+from music_assistant_models.enums import EventType, PlayerType
+from music_assistant_models.errors import (
+    InsufficientPermissions,
+    MediaNotFoundError,
+    MusicAssistantError,
+)
 from plexapi.exceptions import BadRequest, NotFound
 
 from music_assistant.controllers.webserver.helpers.auth_middleware import user_auth_context
 from music_assistant.providers.plex.helpers import compute_client_id
 
-from .access import IdentityCheck, PlaybackBinding, PlaybackDenied, authorize
+from .access import IdentityCheck, PlaybackBinding, PlaybackDenied, authorize, credential_present
 from .gdm import PlexGDMAdvertiser
 from .playback import PlaybackMixin
 from .plextv import build_version
 from .queue_client import PlayerQueueClient
 from .queue_commands import QueueCommandsMixin
 from .queue_sync import QueueSyncMixin
+from .shared import SharedRequest
 from .timeline import TimelineMixin
 
 if TYPE_CHECKING:
     from music_assistant_models.auth import User
+    from music_assistant_models.player_queue import PlayerQueue
 
     from music_assistant.providers.plex import PlexProvider
 
@@ -53,6 +59,7 @@ class PlayerRemoteInstance:
         port: int,
         device_class: str = "speaker",
         remote_control: bool = False,
+        sharing_enabled: Callable[[str], bool] | None = None,
     ) -> None:
         """
         Initialize player remote instance.
@@ -71,6 +78,7 @@ class PlayerRemoteInstance:
         self.port = port
         self.device_class = device_class
         self.remote_control = remote_control
+        self.sharing_enabled = sharing_enabled
         self._lifecycle_lock = asyncio.Lock()
 
         self.client_id = compute_client_id(plex_provider.instance_id, ma_player_id)
@@ -107,6 +115,7 @@ class PlayerRemoteInstance:
                 client_id=self.client_id,
                 ma_player_id=self.ma_player_id,
                 device_class=self.device_class,
+                sharing_enabled=self.sharing_enabled,
             )
             LOGGER.info(
                 "Remote control server for '%s' bound to MA player: %s",
@@ -154,6 +163,7 @@ class PlexRemoteControlServer(QueueCommandsMixin, PlaybackMixin, QueueSyncMixin,
         client_id: str | None = None,
         ma_player_id: str | None = None,
         device_class: str = "speaker",
+        sharing_enabled: Callable[[str], bool] | None = None,
     ) -> None:
         """
         Initialize remote control server.
@@ -208,6 +218,12 @@ class PlexRemoteControlServer(QueueCommandsMixin, PlaybackMixin, QueueSyncMixin,
         # must use the advertised player identity without mutating that shared object.
         self._default_client = PlayerQueueClient(plex_provider._plex_server, self.headers)
         self._binding: PlaybackBinding | None = None
+        self.sharing_enabled = sharing_enabled
+        self.shared_binding: PlaybackBinding | None = None
+        self.shared_queue: PlayerQueue | None = None
+        self.shared_session: str | None = None
+        self.shared_commands: set[tuple[str, int]] = set()
+        self._revocation_epoch = 0
         self._command_lock = asyncio.Lock()
         self._identity_log_times: dict[tuple[str, bool, str], float] = {}
         self._identity_logs_left = 32
@@ -240,6 +256,38 @@ class PlexRemoteControlServer(QueueCommandsMixin, PlaybackMixin, QueueSyncMixin,
         """Stop the HTTP server and unsubscribe from events."""
         async with self._lifecycle_lock:
             await self._cleanup_http_server()
+
+    def withdraw_sharing(self) -> None:
+        """Forget shared eligibility and cancel any pending grant."""
+        self._revocation_epoch += 1
+        self.shared_binding = None
+        self.shared_queue = None
+        self.shared_session = None
+
+    def can_share_player(self, player_id: str) -> bool:
+        """Require the configured physical player itself, never its group or replacement."""
+        players = self.provider.mass.players
+        player = self.player
+        return bool(
+            self.sharing_enabled
+            and self.sharing_enabled(player_id)
+            and self._ma_player_id == player_id
+            and player
+            and players.get_player(player_id) is player
+            and player.player_id == player_id
+            and player.type == PlayerType.PLAYER
+            and player.enabled
+            and player.available
+            and not player.offline_by_power_control
+            and not player.hide_in_ui
+            and not player.private
+            and not player.session_only
+            and not player.synced_to
+            and not player.active_group
+            and not player.static_group_members
+            and not any(member != player_id for member in player.group_members)
+            and players.get_playback_owner(player) is player
+        )
 
     async def handle_root(self, request: web.Request) -> web.Response:
         """Handle root endpoint - return basic player info."""
@@ -301,12 +349,17 @@ class PlexRemoteControlServer(QueueCommandsMixin, PlaybackMixin, QueueSyncMixin,
             self._log_followup(request, "poll")
             try:
                 with user_auth_context(None):
+                    if self.sharing_enabled and not credential_present(request):
+                        return await self._shared_request(request, "poll", self._ma_player_id)
                     candidate, _ = await self._authorize(self._ma_player_id, request, "poll")
                     await candidate.check_owner(self._ma_player_id)
                     self._check_snapshot(self._ma_player_id)
                     viewer = candidate
-            except InsufficientPermissions, ClientError, OSError:
-                pass  # Discovery still gets the minimal speaker state.
+                    LOGGER.debug("Plex poll: authenticated")
+            except MusicAssistantError, ClientError, OSError:
+                LOGGER.debug("Plex poll: denied")
+            except Exception as err:  # noqa: BLE001 - upstream errors may contain private data
+                LOGGER.warning("Plex poll: denied (%s)", type(err).__name__)
         timeline_xml = await self._build_timeline_xml(
             include_metadata=include_metadata, command_id=command_id, viewer=viewer
         )
@@ -457,6 +510,66 @@ class PlexRemoteControlServer(QueueCommandsMixin, PlaybackMixin, QueueSyncMixin,
                     check.outcome,
                 )
 
+    async def _shared_request(
+        self, request: web.Request, command: str, player_id: str
+    ) -> web.Response:
+        """Capture the generation before waiting behind a concurrent handoff."""
+        if not self._binding:
+            raise PlaybackDenied
+        operation = SharedRequest(self, self._binding, player_id, command, request)
+        async with self._command_lock:
+            response = await operation.execute()
+        LOGGER.debug("Plex %s: opted-in shared control", command)
+        return response
+
+    def _revoke_shared_access(self, user: User) -> None:
+        """Invalidate the grant even if a disabled account is later re-enabled."""
+        if self.shared_binding and self.shared_binding.userid == user.user_id:
+            self.withdraw_sharing()
+        else:
+            self._revocation_epoch += 1
+
+    def _grant_sharing(
+        self, binding: PlaybackBinding, player_id: str, epoch: int, starts: bool
+    ) -> None:
+        """Only an authenticated handoff can open a grant. A refresh may retain its prefix."""
+        previous, queue, session = self.shared_binding, self.shared_queue, self.shared_session
+        self.shared_binding = None
+        self.shared_queue = None
+        self.shared_session = None
+        if (
+            not binding.userid
+            or not binding.identity
+            or epoch != self._revocation_epoch
+            or not self.can_share_player(player_id)
+            or not self._bound_item_ids
+            or not (data := self.provider.mass.player_queues.queue_data_or_none(player_id))
+            or not data.session_id
+        ):
+            return
+        if not starts:
+            if (
+                not previous
+                or queue is not data.queue
+                or session != data.session_id
+                or not previous.same_account(binding)
+            ):
+                return
+            retained = {
+                key: previous.applied[key]
+                for key in self._bound_item_ids
+                if key in previous.applied
+            }
+            refreshed = {**retained, **binding.applied}
+            if tuple(refreshed) != self._bound_item_ids:
+                return
+            binding.applied.clear()
+            binding.applied.update(refreshed)
+        if tuple(binding.applied) == self._bound_item_ids:
+            self.shared_binding = binding
+            self.shared_queue = data.queue
+            self.shared_session = data.session_id
+
     def _guarded(self, handler: Handler, command: str = "playback") -> Handler:
         """Serialize commands per speaker and authenticate every private queue operation."""
         starts = handler in (self.handle_play_media, self.handle_create_play_queue)
@@ -470,6 +583,24 @@ class PlexRemoteControlServer(QueueCommandsMixin, PlaybackMixin, QueueSyncMixin,
                 != self.client_id
             ):
                 return web.Response(status=404)
+            if (
+                not edits
+                and self.sharing_enabled
+                and self._binding
+                and self._binding.userid
+                and not credential_present(request)
+            ):
+                self._log_followup(request, command)
+                try:
+                    with user_auth_context(None):
+                        return await self._shared_request(request, command, player_id)
+                except MusicAssistantError, ClientError, OSError:
+                    LOGGER.debug("Plex %s: denied", command)
+                    return web.Response(status=403, text="Playback denied")
+                except Exception as err:  # noqa: BLE001 - do not log private stream errors
+                    LOGGER.error("Plex shared control failed (%s)", type(err).__name__)
+                    return web.Response(status=500, text="Internal error")
+            epoch = self._revocation_epoch
             async with self._command_lock:
                 if not starts:
                     self._log_followup(request, command)
@@ -477,7 +608,13 @@ class PlexRemoteControlServer(QueueCommandsMixin, PlaybackMixin, QueueSyncMixin,
                     with user_auth_context(None):
                         binding, user = await self._authorize(player_id, request, command)
                         if not edits:
-                            return await self._apply_control(handler, request, binding, player_id)
+                            response = await self._apply_control(
+                                handler, request, binding, player_id
+                            )
+                            LOGGER.debug(
+                                "Plex %s: %s", command, "authenticated" if user else "public"
+                            )
+                            return response
                         with user_auth_context(user):
                             async with self._queue_sync_lock:
                                 if not starts:
@@ -485,6 +622,13 @@ class PlexRemoteControlServer(QueueCommandsMixin, PlaybackMixin, QueueSyncMixin,
                                     await binding.check_owner(player_id)
                                     self._check_snapshot(player_id)
                                 response = await self._apply_command(handler, request, binding)
+                                if response.status == 200:
+                                    LOGGER.debug(
+                                        "Plex %s: %s",
+                                        command,
+                                        "authenticated" if user else "public",
+                                    )
+                                    self._grant_sharing(binding, player_id, epoch, starts)
                                 if starts and response.status == 200:
                                     self._start_probe(request, response)
                                 return response
@@ -677,6 +821,11 @@ class PlexRemoteControlServer(QueueCommandsMixin, PlaybackMixin, QueueSyncMixin,
         LOGGER.info("Plex remote control server started on HTTP port %s", self.port)
 
         if self._ma_player_id:
+            self._unsub_callbacks.append(
+                self.provider.mass.webserver.auth.subscribe_user_access_revoked(
+                    self._revoke_shared_access
+                )
+            )
             self._set_reporters((self.provider,))
             self._unsub_callbacks.append(
                 self.provider.mass.subscribe(
@@ -703,6 +852,7 @@ class PlexRemoteControlServer(QueueCommandsMixin, PlaybackMixin, QueueSyncMixin,
 
     async def _cleanup_http_server(self) -> None:
         """Release registered sites once, including partially initialized listeners."""
+        self.withdraw_sharing()
         callbacks, self._unsub_callbacks = self._unsub_callbacks, []
         runner, self.runner = self.runner, None
         self.http_site = None
@@ -713,6 +863,7 @@ class PlexRemoteControlServer(QueueCommandsMixin, PlaybackMixin, QueueSyncMixin,
             if runner:
                 await runner.cleanup()
             async with self._queue_sync_lock:
+                self.withdraw_sharing()
                 self._binding = None
                 self._clear_probe()
                 self._bound_item_ids = ()

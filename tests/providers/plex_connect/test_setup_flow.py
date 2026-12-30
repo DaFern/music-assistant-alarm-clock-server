@@ -276,6 +276,37 @@ async def test_reconfigure_unchanged_identity_preserves_link(token: str | None) 
     assert stored[CONF_PLEXTV_TOKEN] == token
 
 
+@pytest.mark.parametrize("field", [CONF_MASS_PLAYER_ID, CONF_PLEX_PROVIDER_ID])
+async def test_sharing_cannot_follow_reconfiguration(field: str) -> None:
+    """Check the live opt-in again even if enabled while the setup form was open."""
+    selected = {CONF_PLEX_PROVIDER_ID: "plex--1", CONF_MASS_PLAYER_ID: "player1"}
+    finish = mock.AsyncMock(return_value={"instance_id": "plex_connect--1"})
+    session = _make_session(
+        finish,
+        plex_providers=[_provider("plex--1", "Plex"), _provider("plex--2", "Alternative")],
+        players=[_player("player1", "Kitchen"), _player("player2", "Dining")],
+        setup_data=selected,
+        instance_id="plex_connect--1",
+    )
+    submitted: dict[str, ConfigValueType] = {
+        **selected,
+        field: "player2" if field == CONF_MASS_PLAYER_ID else "plex--2",
+    }
+    with mock.patch.object(session.mass.config, "get_raw_provider_config_value") as enabled:
+        task = asyncio.create_task(pc_flow.run_setup(session))
+        await _await_user_form(session)
+        enabled.return_value = True
+        assert session.handle_submit(submitted) is None
+        await session.wait_for_step_change(timeout=1)
+        assert session.current_step
+        assert session.current_step.errors == {"base": "disable_sharing_required"}
+        finish.assert_not_awaited()
+        enabled.return_value = False
+        assert session.handle_submit(submitted) is None
+        await asyncio.wait_for(task, timeout=1)
+        finish.assert_awaited_once_with(session, submitted)
+
+
 async def test_reconfigure_unlinked_identity_can_change() -> None:
     """An unlinked instance can select a different player and Plex provider."""
     selected = {CONF_PLEX_PROVIDER_ID: "plex--1", CONF_MASS_PLAYER_ID: "player1"}

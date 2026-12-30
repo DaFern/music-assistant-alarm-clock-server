@@ -99,6 +99,14 @@ async def test_trusted_speaker_is_explicit_and_stable() -> None:
     }.get
     provider.mass.players.resolve_player_id.side_effect = lambda value: value
     saved = provider.mass.config.get_raw_provider_config_value
+    guard = provider.mass.config.get_raw_core_config_value
+    saved.return_value = None
+    for setting in (None, False):
+        guard.return_value = setting
+        assert provider._sharing_enabled("player1")
+        guard.assert_called_with("player_queues", "library_guard")
+        assert not provider._sharing_enabled("player2")
+    guard.return_value = True
     for value in (None, False, "true", 1):
         saved.return_value = value
         assert not provider._sharing_enabled("player1")

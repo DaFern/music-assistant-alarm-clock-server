@@ -66,6 +66,7 @@ def clean_context() -> Any:
 
 def _owned() -> tuple[Any, User, User]:
     ctrl, _lock = _controller()
+    ctrl.mass.config.get_raw_core_config_value.return_value = True
     ctrl._chapters = Mock()
     owner, requester = _user("A"), _user("B")
     data = ctrl._queue_data["q1"]
@@ -79,6 +80,27 @@ def _owned() -> tuple[Any, User, User]:
     data.autoplay_override = False
     ctrl.mass.webserver.auth.get_user = AsyncMock(return_value=owner)
     return ctrl, owner, requester
+
+
+@pytest.mark.parametrize("setting", [None, False])
+@pytest.mark.parametrize("option", [QueueOption.ADD, QueueOption.NEXT])
+async def test_stock_addition_keeps_requester_and_queue_owner(
+    setting: bool | None, option: QueueOption
+) -> None:
+    """An upgrade keeps stock item attribution even across disjoint catalogues."""
+    ctrl, owner, requester = _owned()
+    owner.provider_filter = ["other"]
+    requester.provider_filter = ["test"]
+    ctrl.mass.config.get_raw_core_config_value.return_value = setting
+    with patch(f"{LOADER}.get_current_user", return_value=requester):
+        await ctrl.play_media("q1", _track("new"), option)
+    data = ctrl._queue_data["q1"]
+    assert data.userid == owner.user_id
+    assert data.items[-1].userid == requester.user_id
+    ctrl.mass.music.check_item_playable_for_user.assert_called_with(
+        data.items[-1].media_item, requester
+    )
+    ctrl.mass.webserver.auth.get_user.assert_not_awaited()
 
 
 @pytest.mark.parametrize("option", [QueueOption.ADD, QueueOption.NEXT, None])

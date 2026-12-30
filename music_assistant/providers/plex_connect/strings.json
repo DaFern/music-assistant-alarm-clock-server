@@ -26,11 +26,11 @@
       }
     },
     "trusted_speaker_warning": {
-      "label": "Privacy warning: If enabled, anyone who can reach this Companion receiver can see the current title, Plex server and track identifiers, progress and playback state, even for private music. They can pause, resume, stop, seek and skip through the existing queue. This does not authenticate listeners or restrict access to your local network."
+      "label": "Privacy warning: When Library Guard is off (the default) or this speaker is trusted, anyone who can reach this receiver can see the current title, Plex server address, track and queue identifiers, and control the active queue, even for private music. Access is not restricted to your local network."
     },
     "trusted_speaker": {
       "label": "Trusted speaker — allow shared playback controls",
-      "description": "I accept this exposure for this speaker. Save, then start playback from Plexamp on this ungrouped speaker. New music and queue edits still require authorization. Switch off and save to withdraw access immediately."
+      "description": "Allow stock Plexamp controls on this ungrouped speaker even with Library Guard enabled under Player Queues. Save, then start a fresh Plexamp handoff. To require authenticated controls, enable Library Guard and leave this switch off."
     },
     "port": {
       "label": "Network Port",

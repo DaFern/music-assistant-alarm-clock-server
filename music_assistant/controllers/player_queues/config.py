@@ -102,6 +102,7 @@ from music_assistant.controllers.player_queues.constants import (
     SMART_SHUFFLE_SONG_RECENCY_OPTIONS,
     ArtistOrder,
 )
+from music_assistant.controllers.player_queues.playback_profile import CONF_LIBRARY_GUARD
 
 if TYPE_CHECKING:
     from music_assistant import MusicAssistant
@@ -141,6 +142,12 @@ def core_config_entries(mass: MusicAssistant) -> tuple[ConfigEntry, ...]:
         *_crossfade_entries(mass, per_queue=False),
         _volume_normalization_entry(per_queue=False),
         _pause_timeout_entry(),
+        ConfigEntry(
+            key=CONF_LIBRARY_GUARD,
+            type=ConfigEntryType.BOOLEAN,
+            default_value=False,
+            category=CATEGORY_PLAYBACK,
+        ),
     )
 
 

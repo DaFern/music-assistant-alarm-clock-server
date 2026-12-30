@@ -852,10 +852,22 @@ mechanism, built in `config.py`). The per-queue entries (`get_queue_config_entri
 Config Controller) repeat the headline settings with a *global* option, their default, that follows
 the global value.
 
+**Library Guard** is an administrator-only setting under Playback, with no per-queue override.
+It defaults to off on new installs and upgrades. By default, someone adding a track to another
+listener's queue uses their own source permissions and receives credit for that track. The
+original listener still owns the queue and its music refills. With Library Guard on, additions
+must be available to both listeners and play under the queue owner's profile. Dynamic sources
+still require owner access in either mode. Family Guard applies independently.
+
+With Library Guard off, anyone who can reach a compatible [Plex Connect](../../providers/plex_connect/README.md)
+receiver can see and control its active Plex queue. With it on, only trusted speakers allow
+these controls without credentials.
+
 | Key | Scope | Default | Read by |
 | --- | --- | --- | --- |
 | `default_enqueue_option_<media type>` (artist, album, track, genre, playlist; hidden: collection, audiobook, podcast, podcast episode, sound effect, folder) | global | *auto* for a track (*play* while the queue plays or is paused, *replace* otherwise), *replace* for the others | `queue_loader.py`, for a play request that names no option |
 | `default_enqueue_option_live_sources` | global | *replace* | `queue_loader.py`, for a radio station |
+| `library_guard` | global | `false` | `playback_profile.py`, `queue_loader.py`, Plex Connect |
 | `default_enqueue_select_artist` | global | `prefer_library` | `media_resolver.py` |
 | `default_enqueue_order_artist` | global | `shuffled_tracks` | `media_resolver.py` |
 | `default_enqueue_select_album` | global | `all_tracks` | `media_resolver.py` |

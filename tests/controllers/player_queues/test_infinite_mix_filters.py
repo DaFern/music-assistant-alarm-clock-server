@@ -301,7 +301,8 @@ async def test_refill_discards_previous_owners_candidates() -> None:
     assert _ids(ctrl) == ["1"]
 
 
-async def test_end_of_queue_recovery_and_shared_access() -> None:
+@pytest.mark.parametrize("guarded", [False, True])
+async def test_end_of_queue_recovery_and_shared_access(guarded: bool) -> None:
     """An end-of-queue recovery stays in the playback profile's catalogue."""
     tracks = [
         _track("1", "library", "p1"),
@@ -309,6 +310,8 @@ async def test_end_of_queue_recovery_and_shared_access() -> None:
         _track("3", "library", "p4"),
     ]
     ctrl = _rig(tracks)
+    settings = {**SETTINGS, "library_guard": guarded}
+    ctrl.mass.config.get_raw_core_config_value.side_effect = lambda _, key: settings.get(key)
     source = _playlist(INFINITE_MIX)
     ctrl.mass.music.get_item_by_uri = AsyncMock(return_value=source)
     with user_auth_context(OWNER):
@@ -320,12 +323,16 @@ async def test_end_of_queue_recovery_and_shared_access() -> None:
     ):
         await ctrl._handle_play_media("q1", source, QueueOption.ADD)
     assert "1" in _ids(ctrl)
-    assert "3" not in _ids(ctrl)
+    assert ("3" in _ids(ctrl)) is not guarded
+    assert "2" not in _ids(ctrl)
+    # Give recovery a fresh owner-only candidate even if the initial mix used p4.
+    tracks.append(_track("4", "library", "p4"))
+    before = len(data.items)
     data.queue.current_index = len(data.items) - 1
     ctrl._still_at_its_end = AsyncMock(return_value=True)
     ctrl._media_resolver.get_dynamic_source_tracks = AsyncMock(return_value=tracks)
     with user_auth_context(VIEWER):
         await ctrl._continue_from_dynamic_source(data.queue, data, None)
-    assert _ids(ctrl)[-1] == "3"
+    assert "4" in _ids(ctrl)[before:]
     assert "2" not in _ids(ctrl)
     ctrl._media_resolver.get_dynamic_source_tracks.assert_not_called()

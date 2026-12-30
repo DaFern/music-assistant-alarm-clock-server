@@ -4,8 +4,10 @@
 
 An established non-empty queue retains its private `PlayerQueueData.userid` on
 Add, Play next and tail-only replacement. Default enqueue options are resolved
-before choosing the profile. Bookmarks, history and autoplay continue to use that
-profile, rather than whichever viewer submitted the addition.
+before choosing the profile. Autoplay continues to use that profile. With
+**Player Queues → Playback → Library Guard** off (the default on new installs
+and upgrades), finite additions use MA's native requester permissions and
+per-item playback attribution. Dynamic sources are still checked for the owner.
 
 A successful explicit Play/Replace or first enqueue onto an empty queue establishes
 fresh attribution. A trusted anonymous start records a known shared context.
@@ -13,6 +15,7 @@ Unattributed old caches stay unknown; clearing an actual queue removes attributi
 The optional `playback_profile_known` cache field is backward compatible and is not
 part of the public `PlayerQueue` model.
 
+With Library Guard enabled, additions play under the retained profile.
 Resolution uses the intersection of the requester and playback profile's provider
 instances. Domain aliases bind to a permitted concrete instance before lookup.
 Authoritative source metadata and expanded leaves are checked, and playback

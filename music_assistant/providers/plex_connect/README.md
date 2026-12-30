@@ -4,45 +4,58 @@ Each Plex Connect instance advertises one Music Assistant player as a Plex Compa
 receiver. Linking it to plex.tv helps clients discover it. Linking does not sign a
 controller in or give it access to a music library.
 
-## Trusted speaker — allow shared playback controls
+## Library Guard and trusted speakers
 
-**Off by default, including on existing installations. Anyone who can reach an
-opted-in receiver can see what's playing and control that queue, even when the
-music is private.** This is a shared speaker, not a private listening session.
-There is no network or IP allowlist. Leave this off where that exposure is unsuitable.
+**Anyone who can reach a compatible receiver can see what's playing and control
+the active Plex queue, including private music.** There is no network or IP
+allowlist. This applies by default on both new installations and upgrades,
+including upgrades from releases with a per-speaker trust switch.
 
-An administrator can edit the Plex Connect instance for one ungrouped player,
-read the warning, turn on **Trusted speaker — allow shared playback controls** and
-save. Start a new authenticated Plexamp handoff to that speaker. Enabling this
-option does not share a queue already playing. Stock Plexamp needs no companion app.
+| Player Queues → Playback → Library Guard | Plex Connect → Trusted speaker | Private Plexamp handoff |
+| --- | --- | --- |
+| Off or unset | Either | Stock-style queue and playback controls |
+| On | Off or unset | Authenticated controls only |
+| On | On | Stock-style queue and playback controls |
 
-Turn the option off and save to withdraw shared access immediately. A trust-only
-change does not restart the listener or stop playback. Disable sharing before
-changing the configured player or Plex source. A missing setting means off.
+An administrator can enable **Library Guard** globally, then enable **Trusted
+speaker** only for individual ungrouped players that should keep shared controls.
+Start a fresh authenticated handoff after enabling sharing. To withdraw it, turn
+on Library Guard and leave the speaker untrusted. The next request checks both
+settings. Stock Plexamp needs no companion app.
+
+Library Guard also governs the additional queue-owner catalogue checks across
+Music Assistant clients. It is independent of Family Guard, source permissions,
+parental restrictions and seasonal Autoplay settings.
 
 ### What a caller without credentials can do
 
-- Poll for the current title, Plex server identifier and track rating key, state,
-  elapsed time, duration and available playback controls. The client may use its
-  own Plex access to fetch artwork. The shared response contains no artwork URL,
-  library path, source address, queue ID, track list or history.
+- Poll for the current title, Plex server address and identifier, metadata key,
+  state, timing, controls, queue ID, version, container and current item ID.
+  Plexamp uses its own Plex access to fetch the queue and artwork. The response
+  does not include server credentials, audio URLs or listening history.
 - Pause, unpause a retained stream, stop, or seek within the current playing track
   at whole-second precision. Stopping ends shared access.
-- Move to an authorized adjacent track already in the queue. Repeated skips can
-  reveal successive titles. There is no wraparound, arbitrary jump, selection by
-  key, or fallback to another item if the requested one cannot be prepared.
+- Step back or forward within a track, skip to an adjacent track, or select an
+  unambiguous existing entry by Plex queue item ID or exact metadata key. The
+  receiver never looks up a new selection from a shared skip request.
+- Set the speaker volume, repeat mode or shuffle state.
 
 The shared path does not allow browsing, playing a new selection, queue creation,
-refresh or editing, changing playback source, grouping, transfer, shuffle, repeat
-or volume changes. Subscriptions do not inherit private poll access. The normal
+refresh or editing the membership, changing playback source, grouping or transfer.
+Subscriptions do not inherit private poll access. The normal
 rules for explicitly whole-home sources and authenticated controls still apply.
 
 ### Authorization and lifetime
 
 A verified handoff establishes the queue owner and exact server, section, source
 instance and recording for each accepted entry. A verified refresh can retain a
-matching queue's existing entries. A Music Assistant queue or a reverse sync alone
-cannot establish a grant. A player link, cookie, connection, controller identifier
+matching queue's existing entries. A successful reverse sync can reorder verified
+items and extend an existing queue with MA-marked Autoplay picks checked against
+the same account and PMS sections. While the new tail awaits synchronization,
+the original queue remains available; shared skips cannot select the new tracks
+until the mirror succeeds. A manual addition cannot extend the grant.
+A Music Assistant queue or a reverse sync alone cannot establish a grant.
+A player link, cookie, connection, controller identifier
 or previous listener never identifies the caller. Invalid or conflicting credentials
 do not fall back to sharing.
 
@@ -63,8 +76,10 @@ command while sharing is active.
 
 ### Checking with stock Plexamp
 
-Use two ungrouped receivers, only one opted in. On the trusted speaker, start
-permitted ordinary and seasonal music and check title, artwork, progress, pause,
+With Library Guard unset, check an existing ungrouped receiver without changing
+its settings. Repeat with Library Guard on and only one of two speakers trusted.
+On the compatible speaker, start permitted ordinary and seasonal music and check
+title, artwork, active queue before and after Autoplay, progress, pause,
 resume, seek, both skip directions and reconnect. Check the original listener's
 history in Music Assistant. Confirm a restricted profile cannot start a disallowed
 selection. Check the second receiver stays strict, then turn sharing off during

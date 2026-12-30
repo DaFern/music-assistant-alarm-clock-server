@@ -214,6 +214,49 @@ class PlaybackBinding:
             raise PlaybackDenied
         return track
 
+    def reconcile_mirror(
+        self, player_id: str, positions: list[int], tracks: list[Any], item_ids: dict[int, int]
+    ) -> None:
+        """Carry verified entries through shuffle and admit only MA's own Autoplay picks."""
+        if not self.applied or not self.identity or not self.userid:
+            return
+        mass = self.sources[0].mass
+        data = mass.player_queues.queue_data_or_none(player_id)
+        if not data or data.userid != self.userid or len(data.items) != len(positions):
+            return
+        access = music_sources_access(mass)
+        updated: dict[str, AppliedTrack] = {}
+        for index, track in zip(positions, tracks, strict=True):
+            item = data.items[index]
+            source = self.source_for(track)
+            if (
+                item.queue_id != player_id
+                or item.userid != self.userid
+                or source.instance_id not in access
+                or plex_key_for_item(item.media_item, source.instance_id) != track.key
+            ):
+                return
+            record = access[source.instance_id]
+            proof = AppliedTrack(
+                player_id,
+                source.instance_id,
+                source._plex_library.key,
+                source._plex_server.machineIdentifier,
+                track.key,
+                record.owner if record else None,
+            )
+            previous = self.applied.get(item.queue_item_id)
+            if previous != proof and (previous is not None or not item.added_by_autoplay):
+                return
+            # A windowed response may omit the new tail even after expansion.
+            # A successful metadata lookup alone does not prove queue membership.
+            if previous is None and index not in item_ids:
+                return
+            updated[item.queue_item_id] = proof
+        if len(updated) == len(data.items) and updated.keys() & self.applied.keys():
+            self.applied.clear()
+            self.applied.update(updated)
+
     async def fetch(self, key: str) -> Any:
         """Resolve a local metadata key on the verified account only."""
         validate_key(key)

@@ -20,6 +20,7 @@ from music_assistant_models.config_entries import ConfigEntry, ConfigValueOption
 from music_assistant_models.enums import ConfigEntryType, EventType, ProviderFeature
 from music_assistant_models.errors import ActionUnavailable
 
+from music_assistant.controllers.player_queues.playback_profile import library_guard_enabled
 from music_assistant.helpers.player import PlayerAvailabilityTracker, get_available_player
 from music_assistant.helpers.util import format_ip_for_url, is_port_in_use, select_free_port
 from music_assistant.models.plugin import PluginProvider
@@ -121,7 +122,12 @@ class PlexConnectProvider(PluginProvider):
     async def update_config(self, config: ProviderConfig, changed_keys: set[str]) -> None:
         """Apply a trust change without restarting the listener or losing playback."""
         trust_key = f"values/{CONF_TRUSTED_SPEAKER}"
-        if trust_key in changed_keys and self._player_instance and self._player_instance.server:
+        if (
+            trust_key in changed_keys
+            and library_guard_enabled(self.mass)
+            and self._player_instance
+            and self._player_instance.server
+        ):
             self._player_instance.server.withdraw_sharing()
         await super().update_config(config, changed_keys - {trust_key})
 
@@ -174,7 +180,12 @@ class PlexConnectProvider(PluginProvider):
         self._on_unload_callbacks.append(
             self.mass.subscribe(
                 self._on_mass_player_event,
-                (EventType.PLAYER_ADDED, EventType.PLAYER_UPDATED, EventType.PLAYER_REMOVED),
+                (
+                    EventType.PLAYER_ADDED,
+                    EventType.PLAYER_UPDATED,
+                    EventType.PLAYER_REMOVED,
+                    EventType.QUEUE_UPDATED,
+                ),
             )
         )
 
@@ -212,17 +223,20 @@ class PlexConnectProvider(PluginProvider):
         return self.mass.players.resolve_player_id(self.mass_player_id)
 
     def _sharing_enabled(self, player_id: str) -> bool:
-        """Check the saved opt-in on this exact receiver, never a merge successor."""
+        """Allow stock controls unless Library Guard requires explicit trust here."""
         return (
             not self._is_stopping()
             and player_id == self.mass_player_id == self._player_id
             and self._instance_player_id == player_id
             and self.mass.get_provider(self.instance_id) is self
             and self.mass.get_provider(self.plex_provider_id) is self._plex_provider
-            and self.mass.config.get_raw_provider_config_value(
-                self.instance_id, CONF_TRUSTED_SPEAKER
+            and (
+                not library_guard_enabled(self.mass)
+                or self.mass.config.get_raw_provider_config_value(
+                    self.instance_id, CONF_TRUSTED_SPEAKER
+                )
+                is True
             )
-            is True
         )
 
     def _option_entries(self) -> tuple[ConfigEntry, ...]:
@@ -600,7 +614,7 @@ class PlexConnectProvider(PluginProvider):
 
     def _on_mass_player_event(self, event: MassEvent) -> None:
         """
-        Handle player added/removed events.
+        Recheck sharing on queue settings changes and follow player availability.
 
         :param event: The event that occurred.
         """
@@ -615,6 +629,8 @@ class PlexConnectProvider(PluginProvider):
             and (event.event == EventType.PLAYER_REMOVED or not server.can_share_player(player_id))
         ):
             server.withdraw_sharing()
+        if event.event == EventType.QUEUE_UPDATED:
+            return
         came_available = self._availability.became_available(event)
         if event.event == EventType.PLAYER_REMOVED:
             if event.object_id != player_id:

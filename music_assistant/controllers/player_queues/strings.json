@@ -4,6 +4,10 @@
     "description": "Configuration of the core player queue management module"
   },
   "config_entries": {
+    "library_guard": {
+      "label": "Library Guard",
+      "description": "Require shared queue additions to be available to both the requester and the playback profile. Require authentication for private Plexamp controls except on trusted speakers. Off by default, including after upgrades: anyone who can reach a compatible Plex Connect receiver can see and control its active Plex queue, including private music. Music source permissions and Family Guard still apply."
+    },
     "autoplay_enabled": {
       "label": "Enable Autoplay by default",
       "description": "Each queue's player controls can still turn it on or off individually."

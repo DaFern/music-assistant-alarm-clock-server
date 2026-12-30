@@ -166,7 +166,7 @@ class _Rig:
         mass.get_provider.side_effect = lambda instance, **_kwargs: (
             self.provider if instance == INSTANCE else self.other_providers.get(instance)
         )
-        mass.config.get_raw_core_config_value.side_effect = lambda _core, _key, default: default
+        mass.config.get_raw_core_config_value.side_effect = lambda _c, _k, default=None: default
         mass.create_task.side_effect = self._create_task
         mass.players.get_player.side_effect = self.players.get
         self.stop_device = AsyncMock(side_effect=self._device_stopped)

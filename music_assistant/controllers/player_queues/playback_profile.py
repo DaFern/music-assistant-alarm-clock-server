@@ -12,6 +12,7 @@ from music_assistant_models.enums import MediaType
 from music_assistant_models.errors import InsufficientPermissions
 from music_assistant_models.media_items import BrowseFolder
 
+from music_assistant.constants import CONF_PLAYER_QUEUES
 from music_assistant.controllers.webserver.helpers.auth_middleware import (
     get_impersonated_user,
     set_impersonated_user,
@@ -26,6 +27,14 @@ if TYPE_CHECKING:
 
     from music_assistant import MusicAssistant
     from music_assistant.controllers.player_queues.state import PlayerQueueData
+
+
+CONF_LIBRARY_GUARD = "library_guard"
+
+
+def library_guard_enabled(mass: MusicAssistant) -> bool:
+    """Read the global opt-in, including changes made while a speaker is playing."""
+    return mass.config.get_raw_core_config_value(CONF_PLAYER_QUEUES, CONF_LIBRARY_GUARD) is True
 
 
 async def catalogue_uri(

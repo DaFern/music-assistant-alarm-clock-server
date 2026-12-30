@@ -91,6 +91,7 @@ from music_assistant.controllers.player_queues.managed_pool import gate_tracks
 from music_assistant.controllers.player_queues.playback_profile import (
     catalogue_uri,
     common_providers,
+    library_guard_enabled,
     queue_transaction,
     require_catalogue_access,
 )
@@ -1165,10 +1166,12 @@ class QueueLoaderMixin(_PlayerQueuesBase):
         # the user requesting the playback; None for anonymous playback
         playback_user = get_current_user()
         requester = playback_user
+        guarded = library_guard_enabled(self.mass)
         profile_known = True
         profile_settled = False
         allowed: set[str] | None = None
         playback_userid = playback_user.user_id if playback_user else None
+        queue_owner_id = playback_userid
         if playback_user:
             self.logger.info(
                 "User %s requested playback.", playback_user.display_name or playback_user.username
@@ -1227,7 +1230,7 @@ class QueueLoaderMixin(_PlayerQueuesBase):
                         # in some cases. This is defensive handling for that parser bug.
                         requested = media_from_dict(requested)  # type: ignore[unreachable]
                         self.logger.debug("Converted to: %s", type(requested))
-                    if isinstance(requested, str):
+                    if guarded and isinstance(requested, str):
                         requested = await catalogue_uri(
                             self.mass, requested, common_providers(requester, requester)
                         )
@@ -1256,15 +1259,20 @@ class QueueLoaderMixin(_PlayerQueuesBase):
                             QueueOption.NEXT,
                             QueueOption.REPLACE_NEXT,
                         ):
-                            playback_userid = queue_data.userid
+                            queue_owner_id = queue_data.userid
                             profile_known = (
-                                queue_data.playback_profile_known or playback_userid is not None
+                                queue_data.playback_profile_known or queue_owner_id is not None
                             )
-                            if playback_userid is None:
-                                playback_user = None
-                            elif not requester or requester.user_id != playback_userid:
-                                playback_user = await self._require_queue_owner(playback_userid)
-                        allowed = common_providers(requester, playback_user)
+                            # Stock MA credits finite additions to their requester. Only
+                            # guarded additions resolve and play under the retained profile.
+                            if guarded:
+                                playback_userid = queue_owner_id
+                                if playback_userid is None:
+                                    playback_user = None
+                                elif not requester or requester.user_id != playback_userid:
+                                    playback_user = await self._require_queue_owner(playback_userid)
+                        if guarded:
+                            allowed = common_providers(requester, playback_user)
                         # A single listener's native source policy also understands plugins,
                         # deferred external tracks and substitute accounts. A shared profile
                         # additionally requires a common concrete source for both listeners.
@@ -1302,12 +1310,15 @@ class QueueLoaderMixin(_PlayerQueuesBase):
                     # onto someone else's queue leaves in place
                     if (
                         (is_dynamic_source(media_item) or (already_dynamic and not plays_next))
-                        and option in (QueueOption.ADD, QueueOption.NEXT)
+                        and option in (QueueOption.ADD, QueueOption.NEXT, QueueOption.REPLACE_NEXT)
                         and not isinstance(media_item, BrowseFolder)
                         and queue_data.userid != (requester.user_id if requester else None)
                         and not self._starts_afresh(queue_data, option)
                     ):
                         owner = playback_user
+                        if not guarded:
+                            owner = await resolve_playback_user(self.mass, queue_id)
+                            self.mass.music.check_item_playable_for_user(media_item, owner)
                         if is_dynamic_source(media_item):
                             # a dynamic source can rest on more than its own provider (a radio
                             # on its seed), so the owner must be able to fetch it as well
@@ -1485,7 +1496,7 @@ class QueueLoaderMixin(_PlayerQueuesBase):
         queue_data.profile_committing = True
         self.mass.cancel_timer(f"queue_play_index_{queue_id}")
         self._set_transitioning(queue_id, False)
-        queue_data.userid = playback_userid
+        queue_data.userid = queue_owner_id
         queue_data.playback_profile_known = profile_known
         if reset_enqueued or not queue_data.items:
             self._reset_enqueued_media_items(queue_data)
@@ -1521,7 +1532,12 @@ class QueueLoaderMixin(_PlayerQueuesBase):
                 # upcoming items and only gets the share of the added sources mixed in. A
                 # play-next insert changes no source, so it leaves the tail untouched.
                 # the pool is built for the queue's owner, who may not be the one adding
-                with user_auth_context(playback_user_or_stand_in(playback_user)):
+                pool_owner = (
+                    playback_user
+                    if queue_owner_id == playback_userid
+                    else await resolve_playback_user(self.mass, queue_id)
+                )
+                with user_auth_context(playback_user_or_stand_in(pool_owner)):
                     if already_dynamic:
                         await self._blend_into_tail(queue_id, added_sources, allowed=allowed)
                     else:

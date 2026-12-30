@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import re
 from typing import TYPE_CHECKING
+from urllib.parse import urlparse
 from xml.etree.ElementTree import Element, SubElement, tostring
 
 from aiohttp import web
-from music_assistant_models.enums import PlaybackState
+from music_assistant_models.enums import PlaybackState, RepeatMode
 from music_assistant_models.errors import MediaNotFoundError
 from music_assistant_models.media_items import Track
 
@@ -47,10 +48,15 @@ class SharedRequest:
         self.player_id = player_id
         self.command = command
         self.mass = server.provider.mass
-        self.ids = server._bound_item_ids
+        self.bound_ids = server._bound_item_ids
+        self.ids = tuple(binding.applied)
         self.revision = (server.play_queue_id, server.play_queue_version)
         self.command_id = request.query.get("commandID", "0")
         self.offset = request.query.get("offset", "")
+        self.key = request.query.get("key", "")
+        self.parameters = {
+            k: request.query[k] for k in ("volume", "repeat", "shuffle") if k in request.query
+        }
         self._validate_request(request)
         data = self.mass.player_queues.queue_data_or_none(player_id)
         if not data or data.queue.current_index is None or not data.queue.current_item:
@@ -74,17 +80,13 @@ class SharedRequest:
             server.shared_commands.add(replay_key)
 
     async def execute(self) -> web.Response:
-        """Run under the listener command lock with no controller or owner identity."""
-        async with (
-            self.server._queue_sync_lock,
-            self.mass.players.get_group_and_player_lock(self.player_id),
-        ):
-            user = await self._check_owner()
-            proof = self._check_track(self.item, user)
-            if self.command == "poll":
-                return self._timeline(proof, user)
-            await self._control(user)
-            return web.Response(status=200)
+        """Run under the receiver, mirror and player locks without assuming an identity."""
+        user = await self._check_owner()
+        proof = self._check_track(self.item, user)
+        if self.command == "poll":
+            return self._timeline(proof, user)
+        await self._control(user)
+        return web.Response(status=200)
 
     def _validate_request(self, request: web.Request) -> None:
         allowed = {"commandID", "type"}
@@ -92,7 +94,27 @@ class SharedRequest:
             allowed.update(("includeMetadata", "wait"))
         elif self.command == "seekTo":
             allowed.add("offset")
-        elif self.command not in {"pause", "play", "stop", "skipPrevious", "skipNext"}:
+        elif self.command == "skipTo":
+            allowed.add("key")
+            if not re.fullmatch(r"(?:/library/metadata/)?[0-9]{1,20}", self.key):
+                raise PlaybackDenied
+        elif self.command == "setParameters":
+            limits = {"volume": 100, "repeat": 2, "shuffle": 1}
+            if not self.parameters or any(
+                not re.fullmatch(r"[0-9]{1,3}", v) or int(v) > limits[k]
+                for k, v in self.parameters.items()
+            ):
+                raise PlaybackDenied
+            allowed.update(limits)
+        elif self.command not in {
+            "pause",
+            "play",
+            "stop",
+            "skipPrevious",
+            "skipNext",
+            "stepBack",
+            "stepForward",
+        }:
             raise PlaybackDenied
         target = "X-Plex-Target-Client-Identifier"
         if (
@@ -151,17 +173,18 @@ class SharedRequest:
             or queue.current_index != self.index
             or queue.current_item is not self.item
             or not self.item.streamdetails
-            or not 0 <= self.index < len(data.items)
+            or not 0 <= self.index < len(self.ids) <= len(self.bound_ids) <= len(data.items)
             or data.items[self.index] is not self.item
-            or self.ids is not self.server._bound_item_ids
+            or self.bound_ids is not self.server._bound_item_ids
             or self.revision != (self.server.play_queue_id, self.server.play_queue_version)
-            or len(data.items) != len(self.ids)
-            or queue.items != len(self.ids)
-            or len(set(self.ids)) != len(self.ids)
+            or queue.items != len(data.items)
+            or len({item.queue_item_id for item in data.items}) != len(data.items)
             or tuple(self.binding.applied) != self.ids
-            or any(
-                item.queue_item_id != key for item, key in zip(data.items, self.ids, strict=True)
-            )
+            or self.bound_ids[: len(self.ids)] != self.ids
+            or any(data.items[i].queue_item_id != key for i, key in enumerate(self.bound_ids))
+            # Between an Autoplay append and its mirror, keep the previous Plex
+            # window usable. Never expose or select the pending tail.
+            or any(not item.added_by_autoplay for item in data.items[len(self.ids) :])
         ):
             raise PlaybackDenied
         return user
@@ -215,28 +238,30 @@ class SharedRequest:
         return proof
 
     def _timeline(self, proof: AppliedTrack, user: User) -> web.Response:
-        """Give Plexamp the current rating ID for its own authenticated PMS lookup."""
+        """Supply Companion's active queue references for Plexamp's own PMS lookup."""
         track = self.item.media_item
-        if not isinstance(track, Track):
+        player = self.server.player
+        if not isinstance(track, Track) or not player:
             raise PlaybackDenied
         duration = round((self.item.duration or 0) * 1000)
-        controls = ["playPause", "stop"]
+        controls = ["volume", "repeat", "shuffle", "playPause", "stop"]
         if (
             duration
             and self.state == PlaybackState.PLAYING
             and self.item.streamdetails
             and self.item.streamdetails.allow_seek
         ):
-            controls.append("seekTo")
+            controls.extend(("seekTo", "stepBack", "stepForward"))
         for step, command in ((-1, "skipPrevious"), (1, "skipNext")):
-            if 0 <= (index := self.index + step) < len(self.data.items):
+            if 0 <= (index := self.index + step) < len(self.ids):
                 try:
                     self._check_track(self.data.items[index], user)
                 except PlaybackDenied, MediaNotFoundError:
                     continue
                 controls.append(command)
+        endpoint = urlparse(self.server.provider._baseurl)
         root = Element("MediaContainer", commandID=self.command_id)
-        SubElement(
+        timeline = SubElement(
             root,
             "Timeline",
             type="music",
@@ -244,10 +269,23 @@ class SharedRequest:
             title=track.name,
             machineIdentifier=proof.machine,
             ratingKey=proof.key.rsplit("/", 1)[1],
+            key=proof.key,
+            address=endpoint.hostname or "",
+            port=str(endpoint.port or (443 if endpoint.scheme == "https" else 32400)),
+            protocol=endpoint.scheme,
+            volume=str(int(player.group_volume or 0)),
+            shuffle=str(int(self.queue.shuffle_enabled)),
+            repeat=str({RepeatMode.ONE: 1, RepeatMode.ALL: 2}.get(self.queue.repeat_mode, 0)),
             duration=str(duration),
             time=str(max(0, round(self.queue.corrected_elapsed_time * 1000))),
             controllable=",".join(controls),
         )
+        if queue_id := self.server.play_queue_id:
+            timeline.set("playQueueID", queue_id)
+            timeline.set("playQueueVersion", str(self.server.play_queue_version))
+            timeline.set("containerKey", f"/playQueues/{queue_id}")
+            if item_id := self.server.play_queue_item_ids.get(self.index):
+                timeline.set("playQueueItemID", str(item_id))
         for kind in ("video", "photo"):
             SubElement(root, "Timeline", type=kind, state="stopped")
         return web.Response(
@@ -255,6 +293,8 @@ class SharedRequest:
             content_type="text/xml",
             headers={
                 "X-Plex-Client-Identifier": self.server.client_id,
+                "Access-Control-Expose-Headers": "X-Plex-Client-Identifier",
+                "Access-Control-Allow-Origin": "*",
                 "Cache-Control": "no-store",
             },
         )
@@ -270,28 +310,57 @@ class SharedRequest:
         elif self.command == "stop":
             await queues.stop(self.player_id)
             self.server.withdraw_sharing()
+        elif self.command == "setParameters":
+            for key, value in self.parameters.items():
+                self._check_track(self.item, await self._check_owner())
+                if key == "volume":
+                    await self.mass.players.cmd_volume_set(self.player_id, int(value))
+                elif key == "repeat":
+                    mode = (RepeatMode.OFF, RepeatMode.ONE, RepeatMode.ALL)[int(value)]
+                    await queues.set_repeat(self.player_id, mode)
+                else:
+                    await queues.set_shuffle(self.player_id, bool(int(value)))
         else:
             await self._move(user)
 
     async def _move(self, user: User) -> None:
         position = 0
         index = self.index
-        if self.command == "seekTo":
+        if self.command in ("seekTo", "stepBack", "stepForward"):
             if (
                 self.state != PlaybackState.PLAYING
                 or not self.item.streamdetails
                 or not self.item.streamdetails.allow_seek
-                or not re.fullmatch(r"[0-9]{1,12}", self.offset)
                 or not self.item.duration
-                or int(self.offset) >= self.item.duration * 1000
             ):
                 raise PlaybackDenied
-            position = int(self.offset) // 1000
+            if self.command == "seekTo":
+                if (
+                    not re.fullmatch(r"[0-9]{1,12}", self.offset)
+                    or int(self.offset) >= self.item.duration * 1000
+                ):
+                    raise PlaybackDenied
+                position = int(self.offset) // 1000
+            else:
+                delta = -10 if self.command == "stepBack" else 30
+                position = max(0, int(self.queue.corrected_elapsed_time) + delta)
+                position = min(position, max(0, int(self.item.duration) - 1))
+        elif self.command == "skipTo":
+            # Resolve only an existing, unambiguous entry. Never fetch a supplied key.
+            matches = [
+                i
+                for i, item_id in self.server.play_queue_item_ids.items()
+                if 0 <= i < len(self.ids)
+                and (str(item_id) == self.key or self.binding.applied[self.ids[i]].key == self.key)
+            ]
+            if not self.server.play_queue_id or len(matches) != 1:
+                raise PlaybackDenied
+            index = matches[0]
         elif self.command in ("skipNext", "skipPrevious"):
             index += 1 if self.command == "skipNext" else -1
         else:
             raise PlaybackDenied
-        if not 0 <= index < len(self.data.items):
+        if not 0 <= index < len(self.ids):
             raise PlaybackDenied
         target = self.data.items[index]
         proof = self._check_track(target, user)
@@ -300,7 +369,7 @@ class SharedRequest:
             return (
                 self.server.shared_binding is self.binding
                 and self.server.can_share_player(self.player_id)
-                and self.server._bound_item_ids is self.ids
+                and self.server._bound_item_ids is self.bound_ids
                 and self.queue.current_item is self.item
                 and self.queue.state == self.state
                 and not blocked_item(self.mass, self.queue, target)

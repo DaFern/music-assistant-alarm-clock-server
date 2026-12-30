@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING
 from unittest.mock import Mock, patch
 
 import pytest
-from music_assistant_models.auth import User, UserRole
+from music_assistant_models.auth import Scope, User, UserRole
 from music_assistant_models.config_entries import ProviderAccess
 from music_assistant_models.enums import (
     ConfigEntryType,
@@ -20,6 +20,7 @@ from music_assistant_models.enums import (
 from music_assistant.constants import (
     CONF_CROSSFADE_DURATION,
     CONF_CROSSFADE_MODE,
+    CONF_PLAYER_QUEUES,
     CONF_VALUE_DISABLED,
     CONF_VALUE_ENABLED,
     CONF_VALUE_GLOBAL,
@@ -59,6 +60,11 @@ from music_assistant.controllers.player_queues.constants import (
     CONF_SMART_SHUFFLE_SONG_RECENCY,
     PLAY_ACTION_PLAY_FROM_HERE,
     PLAY_ACTION_PLAY_TRACK,
+)
+from music_assistant.controllers.player_queues.playback_profile import library_guard_enabled
+from music_assistant.controllers.webserver.helpers.auth_middleware import (
+    has_scope,
+    user_auth_context,
 )
 from tests.common import set_music_source_access
 
@@ -173,6 +179,34 @@ def test_core_config_entries_global_feature_defaults() -> None:
     assert pause_timeout.range == (30, 240)
     assert pause_timeout.category == CATEGORY_PLAYBACK
     assert pause_timeout.advanced
+
+
+def test_library_guard_is_global_and_opt_in() -> None:
+    """Neither an upgrade nor a queue override enables Library Guard."""
+    mass = _mass(similar_tracks=True, smart_fades=True)
+    guard = _by_key(core_config_entries(mass))["library_guard"]
+    assert guard.type == ConfigEntryType.BOOLEAN
+    assert guard.category == CATEGORY_PLAYBACK
+    assert guard.default_value is False
+    assert "library_guard" not in _by_key(queue_config_entries(mass))
+
+
+async def test_library_guard_admin_round_trip(mass: MusicAssistant) -> None:
+    """Only administrators can save the global guard, independently of account settings."""
+    handler = mass.command_handlers["config/core/save"]
+    assert handler.required_scope == Scope.CONFIG_CORE_WRITE
+    for role in (UserRole.GUEST, UserRole.USER, UserRole.SERVICE):
+        assert not has_scope(User("member", "member", role), Scope.CONFIG_CORE_WRITE)
+    admin = User("admin", "admin", UserRole.ADMIN)
+    assert has_scope(admin, Scope.CONFIG_CORE_WRITE)
+    assert not library_guard_enabled(mass)
+    with user_auth_context(admin):
+        for enabled in (True, False):
+            await mass.config.save_core_config_for_api(
+                CONF_PLAYER_QUEUES, {"library_guard": enabled}
+            )
+            assert library_guard_enabled(mass) is enabled
+            assert not mass.config.get("autoplay_profiles")
 
 
 def test_core_config_entries_section_order() -> None:

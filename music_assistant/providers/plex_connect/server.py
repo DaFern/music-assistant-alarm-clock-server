@@ -514,12 +514,23 @@ class PlexRemoteControlServer(QueueCommandsMixin, PlaybackMixin, QueueSyncMixin,
         self, request: web.Request, command: str, player_id: str
     ) -> web.Response:
         """Capture the generation before waiting behind a concurrent handoff."""
-        if not self._binding:
+        binding = self._binding
+        if not binding:
             raise PlaybackDenied
-        operation = SharedRequest(self, self._binding, player_id, command, request)
-        async with self._command_lock:
+        # A poll reads the latest snapshot, including an album load or mirror
+        # already in progress. Mutations must pin their target before waiting.
+        operation = (
+            None if command == "poll" else SharedRequest(self, binding, player_id, command, request)
+        )
+        async with (
+            self._command_lock,
+            self._queue_sync_lock,
+            self.provider.mass.players.get_group_and_player_lock(player_id),
+        ):
+            if operation is None:
+                operation = SharedRequest(self, binding, player_id, command, request)
             response = await operation.execute()
-        LOGGER.debug("Plex %s: opted-in shared control", command)
+        LOGGER.debug("Plex %s: shared control", command)
         return response
 
     def _revoke_shared_access(self, user: User) -> None:
@@ -667,8 +678,28 @@ class PlexRemoteControlServer(QueueCommandsMixin, PlaybackMixin, QueueSyncMixin,
             self._require_account(binding)
             user = await binding.check_owner(player_id)
             self._check_snapshot(player_id)
+            data = self.provider.mass.player_queues.queue_data_or_none(player_id)
+            session = data.session_id if data else None
             with user_auth_context(user):
                 response = await handler(request)
+            # Authenticated transport can open a new MA stream session. Follow
+            # that change only from an existing grant on this exact queue.
+            if (
+                response.status == 200
+                and session
+                and session == self.shared_session
+                and data
+                and data.session_id != session
+                and self.shared_binding is self._binding
+                and self.shared_binding
+                and self.shared_queue is data.queue
+                and data is self.provider.mass.player_queues.queue_data_or_none(player_id)
+                and self._bound_item_ids == self._item_ids(player_id)
+                and data.queue.current_item
+                and data.queue.current_item.queue_item_id in self.shared_binding.applied
+                and self.can_share_player(player_id)
+            ):
+                self.shared_session = data.session_id
         if handler == self.handle_set_parameters and "shuffle" in request.query:
             # MA applies shuffle asynchronously. Release the locks before reverse sync.
             await asyncio.sleep(0.2)

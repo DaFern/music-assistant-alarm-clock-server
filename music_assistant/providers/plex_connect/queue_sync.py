@@ -473,6 +473,8 @@ class QueueSyncMixin:
 
                 await check_snapshot()
                 item_ids = self._play_queue_item_ids_by_position(playqueue)
+                if binding:
+                    binding.reconcile_mirror(player_id, plex_positions, plex_items, item_ids)
                 self.play_queue_id = str(playqueue.playQueueID)
                 self.play_queue_version = playqueue.playQueueVersion
                 self.play_queue_item_ids = {

@@ -251,6 +251,7 @@ async def test_a_fully_refused_request_leaves_the_queue_with_its_user(
     assert cast("PlayerQueueData", ctrl._queue_data["q1"]).userid == OTHER_USER_ID
 
 
+@pytest.mark.parametrize("guarded", [False, True])
 @pytest.mark.parametrize(
     ("option", "ended", "expected_userids", "expected_owner"),
     [
@@ -263,8 +264,9 @@ async def test_a_fully_refused_request_leaves_the_queue_with_its_user(
     ],
 )
 @patch(GET_CURRENT_USER)
-async def test_additions_use_the_queue_profile_and_fresh_starts_use_the_requester(
+async def test_additions_use_the_queue_profile_only_when_guarded(
     mock_get_user: Mock,
+    guarded: bool,
     option: QueueOption,
     ended: bool,
     expected_userids: dict[str, str],
@@ -273,6 +275,7 @@ async def test_additions_use_the_queue_profile_and_fresh_starts_use_the_requeste
     """Adding to someone's queue keeps it theirs; only replacing its content changes the owner."""
     mock_get_user.return_value = User(user_id=USER_ID, username=USER_ID, role=UserRole.USER)
     ctrl = _controller()
+    ctrl.mass.config.get_raw_core_config_value.return_value = guarded
     set_music_source_access(
         ctrl.mass,
         {
@@ -288,7 +291,7 @@ async def test_additions_use_the_queue_profile_and_fresh_starts_use_the_requeste
     mock_get_user.return_value = User(
         user_id=OTHER_USER_ID, username=OTHER_USER_ID, role=UserRole.USER
     )
-    if expected_owner == USER_ID:
+    if guarded and expected_owner == USER_ID:
         with pytest.raises(MediaNotFoundError) as err:
             await ctrl.play_media(
                 "q1", _track("private", BLOCKED_INSTANCE, BLOCKED_INSTANCE), option
@@ -299,6 +302,7 @@ async def test_additions_use_the_queue_profile_and_fresh_starts_use_the_requeste
         ctrl.mass.music.get_item_by_uri = AsyncMock(return_value=track)
     else:
         track = _track("t3", BLOCKED_INSTANCE, BLOCKED_INSTANCE)
+        expected_userids = {**expected_userids, "t3": OTHER_USER_ID}
     await ctrl.play_media("q1", track, option)
 
     queue_data = cast("PlayerQueueData", ctrl._queue_data["q1"])
@@ -370,13 +374,14 @@ async def test_an_added_source_must_be_playable_for_the_queue_owner(
     assert rebuilt_as == ([] if refused else [listener])
 
 
+@pytest.mark.parametrize("option", [QueueOption.ADD, QueueOption.REPLACE_NEXT])
 @pytest.mark.parametrize("owned", [True, False], ids=["owned queue", "anonymous queue"])
 @pytest.mark.parametrize(
     "seed_of_the_adding_user", [True, False], ids=["seed only they see", "seed the owner sees"]
 )
 @patch(GET_CURRENT_USER)
 async def test_a_radio_is_fetched_and_built_for_the_queue_owner(
-    mock_get_user: Mock, owned: bool, seed_of_the_adding_user: bool
+    mock_get_user: Mock, owned: bool, seed_of_the_adding_user: bool, option: QueueOption
 ) -> None:
     """A radio on a plugin passes the source check, but rests on a seed the owner may not see."""
     listener = User(user_id=USER_ID, username=USER_ID, role=UserRole.USER)
@@ -413,10 +418,10 @@ async def test_a_radio_is_fetched_and_built_for_the_queue_owner(
     radio = _dynamic_playlist("seeded", PLUGIN_INSTANCE)
     if seed_of_the_adding_user:
         with pytest.raises(MediaNotFoundError) as err:
-            await ctrl.play_media("q1", radio, QueueOption.ADD)
+            await ctrl.play_media("q1", radio, option)
         assert err.value.translation_key == "media_not_available_for_user"
     else:
-        await ctrl.play_media("q1", radio, QueueOption.ADD)
+        await ctrl.play_media("q1", radio, option)
 
     assert (radio in ctrl._queue_data["q1"].source_items) is not seed_of_the_adding_user
     # an anonymous queue is built as the stand-in its streams use, not as the server
